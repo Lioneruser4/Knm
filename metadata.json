@@ -1,0 +1,6 @@
+{
+  "name": "Konum İzci",
+  "description": "Fotoğraftan GPS verisi okuyarak ve görsel ipuçlarını analiz ederek çekildiği yeri haritada bulan araç.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

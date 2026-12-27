@@ -1,5 +1,5 @@
 import type { PlaceCandidate } from '../types';
-import { prepareOcrCanvasDataUrls } from './image';
+import { prepareOcrCanvasDataUrls, prepareOcrTileDataUrls } from './image';
 
 export interface OcrExtractionResult {
   rawText: string;
@@ -44,6 +44,16 @@ const COUNTRY_CAPITALS: Record<string, [number, number]> = {
   uz: [41.2995, 69.2401],
   tm: [37.95, 58.3833],
   ua: [50.4501, 30.5234],
+  fr: [48.8566, 2.3522],
+  it: [41.9028, 12.4964],
+  ae: [24.4539, 54.3773],
+  us: [38.8951, -77.0364],
+  gb: [51.5074, -0.1278],
+  in: [28.6139, 77.209],
+  eg: [30.0444, 31.2357],
+  de: [52.52, 13.405],
+  es: [40.4168, -3.7038],
+  nl: [52.3676, 4.9041],
 };
 
 const KNOWN_PLACES: Array<{
@@ -114,7 +124,56 @@ const COUNTRY_ALIASES: Array<{ name: string; code: string; aliases: string[] }> 
   { name: 'Özbəkistan', code: 'uz', aliases: ['ozbekistan', 'uzbekistan'] },
   { name: 'Türkmənistan', code: 'tm', aliases: ['turkmenistan'] },
   { name: 'Ukrayna', code: 'ua', aliases: ['ukrayna', 'ukraine'] },
+  { name: 'Fransa', code: 'fr', aliases: ['fransa', 'france'] },
+  { name: 'İtaliya', code: 'it', aliases: ['italiya', 'italy', 'italia'] },
+  { name: 'Birləşmiş Ərəb Əmirlikləri', code: 'ae', aliases: ['bae', 'birləşmiş ərəb əmirlikləri', 'birləsmis ereb emirlikleri', 'uae', 'united arab emirates', 'dubai', 'dubay'] },
+  { name: 'ABŞ', code: 'us', aliases: ['abs', 'abd', 'usa', 'united states', 'amerika', 'america'] },
+  { name: 'Böyük Britaniya', code: 'gb', aliases: ['boyuk britaniya', 'böyük britaniya', 'great britain', 'united kingdom', 'uk', 'england', 'ingiltere'] },
+  { name: 'Hindistan', code: 'in', aliases: ['hindistan', 'india'] },
+  { name: 'Misir', code: 'eg', aliases: ['misir', 'egypt'] },
+  { name: 'Almaniya', code: 'de', aliases: ['almaniya', 'germany', 'deutschland'] },
+  { name: 'İspaniya', code: 'es', aliases: ['ispaniya', 'spain', 'espana'] },
+  { name: 'Niderland', code: 'nl', aliases: ['niderland', 'hollandiya', 'netherlands', 'holland'] },
 ];
+
+// Well-known landmarks. A photo can show only part of their name (a head or a
+// pole can cover the last letters), so matching also accepts fuzzy and partial words.
+const KNOWN_LANDMARKS: Array<{
+  name: string;
+  city: string;
+  country: string;
+  countryCode: string;
+  lat: number;
+  lon: number;
+  radiusMeters: number;
+  aliases: string[];
+}> = [
+  {
+    name: 'Dövlət Bayrağı Meydanı',
+    city: 'Bakı',
+    country: 'Azərbaycan',
+    countryCode: 'az',
+    lat: 40.3792,
+    lon: 49.8736,
+    radiusMeters: 160,
+    aliases: ['dovlet bayragi meydani', 'bayraq meydani', 'bayrak meydani', 'milli bayraq meydani', 'flag square', 'national flag square', 'bayraq']},
+  { name: 'Qız Qalası', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3664, lon: 49.8372, radiusMeters: 90, aliases: ['qiz qalasi', 'maiden tower', 'kiz kulesi'] },
+  { name: 'İçərişəhər', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3667, lon: 49.8352, radiusMeters: 350, aliases: ['iceriseher', 'iceri seher', 'icherisheher', 'old city baku', 'old city'] },
+  { name: 'Heydər Əliyev Mərkəzi', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3958, lon: 49.8677, radiusMeters: 160, aliases: ['heyder eliyev merkezi', 'heydar aliyev center', 'heydar aliyev centre'] },
+  { name: 'Alov Qüllələri', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3606, lon: 49.8347, radiusMeters: 130, aliases: ['alov qulleleri', 'alov qulleleri', 'flame towers', 'flame tower'] },
+  { name: 'Dənizkənarı Milli Park', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3683, lon: 49.8467, radiusMeters: 900, aliases: ['denizkenari milli park', 'baki bulvari', 'baku boulevard', 'baku bulvar', 'deniz kenari'] },
+  { name: 'Azadlıq Meydanı', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3719, lon: 49.8539, radiusMeters: 160, aliases: ['azadliq meydani', 'azadlig meydani', 'freedom square baku'] },
+  { name: 'Eiffel Qülləsi', city: 'Paris', country: 'Fransa', countryCode: 'fr', lat: 48.8584, lon: 2.2945, radiusMeters: 120, aliases: ['eiffel qullesi', 'eiffel tower', 'eyfel qullesi', 'eyfel tower', 'eiffel', 'eyfel'] },
+  { name: 'Kolizey', city: 'Roma', country: 'İtaliya', countryCode: 'it', lat: 41.8902, lon: 12.4922, radiusMeters: 120, aliases: ['kolizey', 'colosseum', 'coliseum'] },
+  { name: 'Tac Mahal', city: 'Aqra', country: 'Hindistan', countryCode: 'in', lat: 27.1751, lon: 78.0421, radiusMeters: 150, aliases: ['tac mahal', 'taj mahal'] },
+  { name: 'Bürc Xəlifə', city: 'Dubay', country: 'Birləşmiş Ərəb Əmirlikləri', countryCode: 'ae', lat: 25.1972, lon: 55.2744, radiusMeters: 130, aliases: ['burc xelife', 'burj khalifa', 'burj dubai'] },
+  { name: 'Azadlıq Heykəli', city: 'Nyu-York', country: 'ABŞ', countryCode: 'us', lat: 40.6892, lon: -74.0445, radiusMeters: 120, aliases: ['azadliq heykeli', 'statue of liberty'] },
+  { name: 'Biq Ben', city: 'London', country: 'Böyük Britaniya', countryCode: 'gb', lat: 51.5007, lon: -0.1246, radiusMeters: 100, aliases: ['biq ben', 'big ben'] },
+  { name: 'Kreml', city: 'Moskva', country: 'Rusiya', countryCode: 'ru', lat: 55.752, lon: 37.6175, radiusMeters: 300, aliases: ['kreml', 'kremlin', 'moskva kremli'] },
+];
+
+export const KNOWN_CITY_NAMES = Array.from(new Set(KNOWN_PLACES.map((p) => p.name)));
+export const KNOWN_COUNTRY_NAMES = COUNTRY_ALIASES.map((c) => c.name);
 
 function cleanPhrase(raw: string): string {
   return raw
@@ -191,14 +250,349 @@ export function findPlaceHint(text: string): PlaceHint | null {
   return null;
 }
 
+function levenshtein(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const prev = new Array<number>(b.length + 1);
+  const curr = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= b.length; j++) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
+function fuzzyTokenMatch(token: string, target: string): boolean {
+  if (!token || !target) return false;
+  if (token === target) return true;
+  if (token.length < 4 || target.length < 4) return false;
+  if (target.startsWith(token) || token.startsWith(target)) return true;
+  if (token.length >= 5 && target.length >= 5) {
+    const allowed = Math.max(1, Math.floor(Math.min(token.length, target.length) / 4));
+    if (levenshtein(token, target) <= allowed) return true;
+  }
+  return false;
+}
+
+/** Guesses a city/country when the last letters are covered or blurred, e.g. "Bak" -> Bakı. */
+export function findPartialPlaceHint(text: string): PlaceHint | null {
+  const norm = normalizeForMatch(text);
+  if (!norm) return null;
+  const tokens = norm.split(' ').filter((t) => t.length >= 3);
+  if (tokens.length === 0) return null;
+
+  let best: { place: (typeof KNOWN_PLACES)[number]; score: number } | null = null;
+  for (const place of KNOWN_PLACES) {
+    const names = [place.name, ...place.aliases].map((x) => normalizeForMatch(x));
+    for (const alias of names) {
+      for (const token of tokens) {
+        if (token.length < 3 || alias.length <= token.length) continue;
+        if (alias.startsWith(token) && alias.length - token.length <= 4) {
+          const score = token.length * 10 - (alias.length - token.length);
+          if (!best || score > best.score) best = { place, score };
+        }
+      }
+    }
+  }
+  if (best) {
+    return {
+      name: best.place.name,
+      country: best.place.country,
+      countryCode: best.place.countryCode,
+      lat: best.place.lat,
+      lon: best.place.lon,
+    };
+  }
+
+  for (const country of COUNTRY_ALIASES) {
+    const names = [country.name, ...country.aliases].map((x) => normalizeForMatch(x));
+    for (const alias of names) {
+      for (const token of tokens) {
+        if (token.length < 4 || alias.length <= token.length) continue;
+        if (alias.startsWith(token) && alias.length - token.length <= 3) {
+          const cap = COUNTRY_CAPITALS[country.code] ?? [0, 0];
+          return {
+            name: country.name,
+            country: country.name,
+            countryCode: country.code,
+            lat: cap[0],
+            lon: cap[1],
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** Finds known landmarks in OCR text, including partially readable names. */
+export function findLandmarkCandidates(text: string, hint: PlaceHint | null): PlaceCandidate[] {
+  const norm = normalizeForMatch(text);
+  if (!norm) return [];
+  const tokens = norm.split(' ').filter(Boolean);
+  const tokenSet = new Set(tokens);
+  const tokenList = Array.from(tokenSet);
+
+  const hits: Array<{ landmark: (typeof KNOWN_LANDMARKS)[number]; score: number }> = [];
+  for (const landmark of KNOWN_LANDMARKS) {
+    if (hint && !buildCountryMatches(landmark.country, hint)) continue;
+    let best = 0;
+    for (const alias of landmark.aliases) {
+      const aliasNorm = normalizeForMatch(alias);
+      const aliasTokens = aliasNorm.split(' ').filter((t) => t.length >= 4);
+      if (aliasTokens.length === 0) continue;
+      let matched = 0;
+      for (const at of aliasTokens) {
+        if (tokenList.some((tt) => fuzzyTokenMatch(tt, at))) matched++;
+      }
+      const required = aliasTokens.length <= 2 ? aliasTokens.length : aliasTokens.length - 1;
+      if (matched >= required && matched > 0) {
+        best = Math.max(best, matched * 10 + aliasNorm.length);
+      }
+    }
+    if (best > 0) hits.push({ landmark, score: best });
+  }
+
+  return hits
+    .sort((a, b) => b.score - a.score)
+    .map(({ landmark }) => ({
+      name: landmark.name,
+      displayName: [landmark.name, landmark.city, landmark.country].filter(Boolean).join(', '),
+      city: landmark.city,
+      country: landmark.country,
+      latitude: landmark.lat,
+      longitude: landmark.lon,
+      radiusMeters: landmark.radiusMeters,
+      source: 'landmark' as const,
+      queryUsed: 'landmark',
+    }));
+}
+
+function findCountryByName(countryText: string): { name: string; code: string } | null {
+  const n = normalizeForMatch(countryText);
+  if (!n) return null;
+  for (const c of COUNTRY_ALIASES) {
+    const names = [c.name, ...c.aliases].map((x) => normalizeForMatch(x));
+    if (names.some((x) => x === n || (n.length >= 4 && (x.startsWith(n) || x.includes(n))))) {
+      return { name: c.name, code: c.code };
+    }
+  }
+  return null;
+}
+
+function findKnownPlaceByName(cityText: string): (typeof KNOWN_PLACES)[number] | null {
+  const n = normalizeForMatch(cityText);
+  if (!n) return null;
+  for (const p of KNOWN_PLACES) {
+    const names = [p.name, ...p.aliases].map((x) => normalizeForMatch(x));
+    if (names.some((x) => x === n || (n.length >= 3 && x.startsWith(n)))) return p;
+  }
+  return null;
+}
+
+interface PhotonFeature {
+  geometry?: { coordinates?: [number, number] };
+  properties?: Record<string, string | undefined>;
+}
+
+async function photonSearchFirst(query: string): Promise<PhotonFeature | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const url = new URL('https://photon.komoot.io/api/');
+      url.searchParams.set('limit', '1');
+      url.searchParams.set('q', query);
+      const res = await fetch(url.toString(), { signal: controller.signal });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { features?: PhotonFeature[] };
+      return data.features?.[0] ?? null;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** Turns optional manual country/city fields into a map hint without any API key. */
+export async function resolvePlaceHint(
+  cityText: string,
+  countryText: string,
+): Promise<PlaceHint | null> {
+  const city = cityText.trim();
+  const country = countryText.trim();
+  if (!city && !country) return null;
+
+  const countryInfo = country ? findCountryByName(country) : null;
+  const knownCity = city ? findKnownPlaceByName(city) : null;
+  if (knownCity) {
+    return {
+      name: knownCity.name,
+      country: countryInfo?.name ?? knownCity.country,
+      countryCode: countryInfo?.code ?? knownCity.countryCode,
+      lat: knownCity.lat,
+      lon: knownCity.lon,
+    };
+  }
+
+  if (city) {
+    const feature = await photonSearchFirst([city, countryInfo?.name ?? country].filter(Boolean).join(' '));
+    const coords = feature?.geometry?.coordinates;
+    if (coords && coords.length >= 2) {
+      const lon = Number(coords[0]);
+      const lat = Number(coords[1]);
+      if (Number.isFinite(lat) && Number.isFinite(lon)) {
+        const p = feature?.properties ?? {};
+        const hitCountry = (p.country || '').trim();
+        return {
+          name: city,
+          country: countryInfo?.name ?? hitCountry,
+          countryCode: countryInfo?.code ?? '',
+          lat,
+          lon,
+        };
+      }
+    }
+    if (countryInfo) {
+      const cap = COUNTRY_CAPITALS[countryInfo.code] ?? [0, 0];
+      if (cap[0] !== 0 || cap[1] !== 0) {
+        return {
+          name: city,
+          country: countryInfo.name,
+          countryCode: countryInfo.code,
+          lat: cap[0],
+          lon: cap[1],
+        };
+      }
+    }
+    return null;
+  }
+
+  if (countryInfo) {
+    const cap = COUNTRY_CAPITALS[countryInfo.code] ?? [0, 0];
+    const feature = cap[0] === 0 ? await photonSearchFirst(countryInfo.name) : null;
+    const coords = feature?.geometry?.coordinates;
+    const lat = coords ? Number(coords[1]) : cap[0];
+    const lon = coords ? Number(coords[0]) : cap[1];
+    if (Number.isFinite(lat) && Number.isFinite(lon) && (lat !== 0 || lon !== 0)) {
+      return {
+        name: countryInfo.name,
+        country: countryInfo.name,
+        countryCode: countryInfo.code,
+        lat,
+        lon,
+      };
+    }
+  }
+  return null;
+}
+
+/** Finds cemeteries near a city hint via open Overpass data (no API key). */
+export async function searchCemeteriesNear(
+  hint: PlaceHint | null,
+  fallbackQueries: string[] = [],
+): Promise<PlaceCandidate[]> {
+  const hits: PlaceCandidate[] = [];
+  const seen = new Set<string>();
+  const add = (hit: PlaceCandidate) => {
+    if (!Number.isFinite(hit.latitude) || !Number.isFinite(hit.longitude)) return;
+    const key = `${normalizeForMatch(hit.name)}|${hit.latitude.toFixed(3)}|${hit.longitude.toFixed(3)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    hits.push(hit);
+  };
+
+  if (hint && Number.isFinite(hint.lat) && Number.isFinite(hint.lon) && (hint.lat !== 0 || hint.lon !== 0)) {
+    const radius = hint.name === hint.country ? 50000 : 30000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const query = `[out:json][timeout:6];(nwr["landuse"="cemetery"](around:${radius},${hint.lat},${hint.lon});nwr["amenity"="grave_yard"](around:${radius},${hint.lat},${hint.lon});nwr["name"~"qəbiristanlıq|qebiristanliq|məzarlıq|mezarlik|cemetery|grave",i](around:${radius},${hint.lat},${hint.lon}););out center tags 15;`;
+      const res = await fetch('https://overpass-api.de/api/interpreter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          elements?: Array<{
+            lat?: number;
+            lon?: number;
+            center?: { lat?: number; lon?: number };
+            tags?: Record<string, string>;
+          }>;
+        };
+        for (const el of data.elements ?? []) {
+          const lat = el.lat ?? el.center?.lat;
+          const lon = el.lon ?? el.center?.lon;
+          if (typeof lat !== 'number' || typeof lon !== 'number') continue;
+          const tags = el.tags ?? {};
+          const name = (tags.name || tags['name:az'] || tags['name:en'] || '').trim();
+          if (!name) continue;
+          const city = hint.name !== hint.country ? hint.name : (tags['addr:city'] || '').trim();
+          add({
+            name,
+            displayName: [name, city, hint.country].filter(Boolean).join(', '),
+            city,
+            country: hint.country,
+            latitude: lat,
+            longitude: lon,
+            radiusMeters: 120,
+            source: 'overpass',
+            queryUsed: 'qəbiristanlıq',
+          });
+        }
+      }
+    } catch {
+      // Network failure: fall back to Photon/Nominatim below
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (hits.length === 0) {
+    for (const q of fallbackQueries.slice(0, 2)) {
+      const found = await searchFreeMapDirect(
+        q,
+        hint?.name && hint.name !== hint.country ? hint.name : '',
+        hint?.country ?? '',
+        hint && (hint.lat !== 0 || hint.lon !== 0) ? { lat: hint.lat, lon: hint.lon } : undefined,
+        hint?.countryCode,
+      );
+      for (const f of found) {
+        if (/qəbir|qebir|qabir|məzar|mezar|cemet|grave/i.test(f.name)) add(f);
+      }
+    }
+  }
+
+  if (hint && (hint.lat !== 0 || hint.lon !== 0)) {
+    hits.sort(
+      (a, b) =>
+        Math.hypot(a.latitude - hint.lat, a.longitude - hint.lon) -
+        Math.hypot(b.latitude - hint.lat, b.longitude - hint.lon),
+    );
+  }
+  return hits.slice(0, 6);
+}
+
 export async function runBrowserOcr(
   file: File,
-  onProgress?: (label: string) => void,
+  options?: { onProgress?: (label: string) => void; includeTiles?: boolean },
 ): Promise<OcrExtractionResult> {
+  const onProgress = options?.onProgress;
   onProgress?.('Yazı tanıma motoru yüklənir…');
-  const [{ createWorker }, preparedUrls] = await Promise.all([
+  const [{ createWorker }, preparedUrls, tileUrls] = await Promise.all([
     import('tesseract.js'),
     prepareOcrCanvasDataUrls(file),
+    options?.includeTiles ? prepareOcrTileDataUrls(file).catch(() => [] as string[]) : Promise.resolve([] as string[]),
   ]);
 
   const logger = (msg: { status?: string; progress?: number }) => {
@@ -219,8 +613,14 @@ export async function runBrowserOcr(
 
   try {
     const rawParts: string[] = [];
-    for (const url of preparedUrls) {
+    const allUrls = [...preparedUrls, ...tileUrls];
+    let pass = 0;
+    for (const url of allUrls) {
+      pass++;
       try {
+        if (tileUrls.length > 0 && pass > preparedUrls.length) {
+          onProgress?.(`Yaxın sahələr oxunur (${pass - preparedUrls.length}/${tileUrls.length})…`);
+        }
         const result = await worker.recognize(url);
         if (result.data.text) rawParts.push(result.data.text);
       } catch {
@@ -549,20 +949,15 @@ export function buildCountryMatches(
   const b = normalizeForMatch(hint.country);
   if (!a || !b) return true;
   if (a.includes(b) || b.includes(a)) return true;
-  // Common English/local country name pairs
-  const pairs: Array<[string, string]> = [
-    ['azerbaycan', 'azerbaijan'],
-    ['turkiye', 'turkey'],
-    ['gurcustan', 'georgia'],
-    ['rusiya', 'russia'],
-    ['qazaxistan', 'kazakhstan'],
-    ['ermenistan', 'armenia'],
-    ['ozbekistan', 'uzbekistan'],
-    ['turkmenistan', 'turkmenistan'],
-    ['ukrayna', 'ukraine'],
-  ];
-  for (const [x, y] of pairs) {
-    if ((a.includes(x) && b.includes(y)) || (a.includes(y) && b.includes(x))) return true;
-  }
+
+  const namesOf = (entry: { name: string; aliases: string[] }) =>
+    [entry.name, ...entry.aliases].map((x) => normalizeForMatch(x)).filter(Boolean);
+  const matchesAny = (value: string, names: string[]) =>
+    names.some((n) => value === n || value.includes(n) || n.includes(value));
+
+  const hintEntry = COUNTRY_ALIASES.find((c) => matchesAny(b, namesOf(c)));
+  if (hintEntry) return matchesAny(a, namesOf(hintEntry));
+  const hitEntry = COUNTRY_ALIASES.find((c) => matchesAny(a, namesOf(c)));
+  if (hitEntry) return matchesAny(b, namesOf(hitEntry));
   return false;
 }

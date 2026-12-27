@@ -50,8 +50,33 @@ export interface PlaceCandidate {
   latitude: number;
   longitude: number;
   radiusMeters: number;
-  source: 'photon' | 'nominatim';
+  source: 'photon' | 'nominatim' | 'overpass' | 'landmark';
   queryUsed: string;
+}
+
+export type SceneType =
+  | 'building'
+  | 'cemetery'
+  | 'nature'
+  | 'water'
+  | 'unknown';
+
+export interface PixelScanReport {
+  width: number;
+  height: number;
+  pixelsScanned: number;
+  cells: number;
+  sceneType: SceneType;
+  sceneLabel: string;
+  buildingPercent: number;
+  skyPercent: number;
+  greenPercent: number;
+  stonePercent: number;
+  edgePercent: number;
+  textPercent: number;
+  cemeteryScore: number;
+  keywords: string[];
+  summary: string;
 }
 
 export interface VisualClue {

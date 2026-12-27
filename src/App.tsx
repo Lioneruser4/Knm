@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
-import { Upload, X, AlertCircle, MapPin, RotateCcw, ImagePlus } from 'lucide-react';
+import { Upload, X, AlertCircle, MapPin, RotateCcw, ImagePlus, Search } from 'lucide-react';
 import type {
   ExifMetadata,
   MapTarget,
+  PixelScanReport,
   PlaceCandidate,
   PlaceSuggestion,
   ReverseAddress,
@@ -12,14 +13,22 @@ import type {
 import { extractExifMetadata } from './utils/exif';
 import { formatCoords, formatFileSize, formatRadius, prepareImageForAnalysis } from './utils/image';
 import {
+  KNOWN_CITY_NAMES,
+  KNOWN_COUNTRY_NAMES,
   buildCountryMatches,
+  findLandmarkCandidates,
+  findPartialPlaceHint,
   findPlaceHint,
   hasDistinctiveOverlap,
   isGenericWord,
   normalizeForMatch,
+  resolvePlaceHint,
   runBrowserOcr,
+  searchCemeteriesNear,
   searchFreeMapDirect,
 } from './utils/ocr';
+import type { PlaceHint } from './utils/ocr';
+import { analyzePixels } from './utils/pixelScan';
 import { LocationMap } from './components/LocationMap';
 
 interface LocateOutcome {
@@ -44,9 +53,10 @@ const ACCEPTED_TYPES = new Set([
 ]);
 
 const SCAN_STEPS = [
-  'Şəkil analiz olunur…',
-  'Binalar, siluet və yazılar araşdırılır…',
-  'Açıq mənbəli xəritələrdə yoxlanılır…',
+  'Piksellər yoxlanılır — binalar, naxışlar, yazılar…',
+  'Yazılar oxunur və yarımçıq hərflər tamamlanır…',
+  'Məşhur yerlər və açıq xəritə uyğunlaşdırılır…',
+  'İkinci keçid: daha dərin axtarış…',
 ];
 
 function isValidCoord(lat: number, lon: number): boolean {
@@ -208,7 +218,14 @@ function buildVisualOutcome(visual: VisualAnalysisResult): LocateOutcome {
       longitude: p.longitude,
       radiusMeters: p.radiusMeters,
       reason: 'Xəritə ilə uyğunlaşdı',
-      source: p.source,
+      source:
+        p.source === 'overpass'
+          ? 'overpass'
+          : p.source === 'photon'
+            ? 'photon'
+            : p.source === 'landmark'
+              ? 'ai'
+              : 'nominatim',
     });
   }
 
@@ -234,7 +251,19 @@ function buildVisualOutcome(visual: VisualAnalysisResult): LocateOutcome {
   };
 }
 
-function buildOcrOutcome(places: PlaceCandidate[], texts: string[]): LocateOutcome {
+function reasonForCandidate(p: PlaceCandidate): string {
+  if (p.queryUsed === 'landmark') return 'Şəkildəki məşhur yer';
+  if (p.queryUsed === 'manual_center') return 'Yazdığınız şəhərin mərkəzi';
+  if (p.queryUsed === 'center') return 'Şəhər mərkəzi';
+  if (p.source === 'overpass') return 'Qəbiristanlıq formasına uyğun';
+  if (p.queryUsed === 'qəbiristanlıq') return 'Qəbiristanlıq formasına uyğun';
+  return 'Şəkildəki yazı ilə uyğunlaşdı';
+}
+
+function buildOcrOutcome(
+  places: PlaceCandidate[],
+  texts: string[],
+): LocateOutcome {
   const candidates: PlaceSuggestion[] = [];
   for (const p of places) {
     if (candidates.length >= 4) break;
@@ -249,30 +278,92 @@ function buildOcrOutcome(places: PlaceCandidate[], texts: string[]): LocateOutco
       latitude: p.latitude,
       longitude: p.longitude,
       radiusMeters: p.radiusMeters,
-      reason: 'Şəkildəki yazı ilə uyğunlaşdı',
-      source: p.source,
+      reason: reasonForCandidate(p),
+      source:
+        p.source === 'overpass'
+          ? 'overpass'
+          : p.source === 'photon'
+            ? 'photon'
+            : p.source === 'landmark'
+              ? 'ai'
+              : 'nominatim',
     });
   }
   const primary = candidates[0];
+  const primaryRaw = places[0];
+
+  let confidence: 'high' | 'medium' | 'low' = 'medium';
+  let confidenceLabel = 'Şəkildəki yazı ilə tapıldı';
+  let honestNote = 'Yer şəkildəki yazılar və açıq xəritə (OpenStreetMap) ilə tapıldı.';
+
+  if (primaryRaw?.queryUsed === 'landmark') {
+    confidence = 'high';
+    confidenceLabel = 'Şəkildəki məşhur yer';
+    honestNote = 'Yer şəkildəki yazı və məşhur yer siyahısı ilə tapıldı.';
+  } else if (primaryRaw?.queryUsed === 'manual_center' || primaryRaw?.queryUsed === 'center') {
+    confidence = 'low';
+    confidenceLabel = 'Şəhər mərkəzi';
+    honestNote =
+      primaryRaw?.queryUsed === 'manual_center'
+        ? 'Şəkildən dəqiq yer tapılmadı; yazdığınız şəhərin mərkəzi göstərilir.'
+        : 'Dəqiq obyekt tapılmadı; şəkildəki şəhərin mərkəzi göstərilir.';
+  } else if (primaryRaw?.source === 'overpass' || primaryRaw?.queryUsed === 'qəbiristanlıq') {
+    confidenceLabel = 'Qəbiristanlıq uyğunlaşdı';
+    honestNote = 'Şəkildəki diziliş qəbiristanlığa uyğundur; yaxınlıqdakı qəbiristanlıqlar göstərilir.';
+  }
+
   return {
     title: primary?.label || 'Naməlum yer',
     subtitle: [primary?.city, primary?.country].filter(Boolean).join(', '),
     candidates,
-    confidence: 'medium',
-    confidenceLabel: 'Şəkildəki yazı ilə tapıldı',
+    confidence,
+    confidenceLabel,
     summary: texts.length > 0 ? `Oxunan yazılar: ${texts.slice(0, 8).join(' · ')}` : '',
-    honestNote: 'Yer şəkildəki yazılar və açıq xəritə (OpenStreetMap) ilə tapıldı.',
+    honestNote,
     isExif: false,
   };
 }
 
+interface PipelineOptions {
+  manualHint: PlaceHint | null;
+  pixel: PixelScanReport | null;
+  includeTiles: boolean;
+  onProgress?: (label: string) => void;
+}
+
 async function runOcrPipeline(
   file: File,
-): Promise<{ texts: string[]; places: PlaceCandidate[] }> {
-  const ocr = await runBrowserOcr(file);
-  const allTexts = Array.from(new Set([...ocr.lines, ...ocr.phrases, ...ocr.words])).slice(0, 24);
-  const hint = findPlaceHint([ocr.rawText, ...allTexts].join(' '));
+  options: PipelineOptions,
+): Promise<{ texts: string[]; places: PlaceCandidate[]; hint: PlaceHint | null }> {
+  const { manualHint, pixel, includeTiles, onProgress } = options;
+  const ocr = await runBrowserOcr(file, { includeTiles, onProgress });
+  const allTexts = Array.from(new Set([...ocr.lines, ...ocr.phrases, ...ocr.words])).slice(0, 30);
+  const joined = [ocr.rawText, ...allTexts].join(' ');
+  const ocrHint = findPlaceHint(joined) ?? findPartialPlaceHint(joined);
+  const hint = manualHint ?? ocrHint;
+  const cemeteryScene = pixel?.sceneType === 'cemetery';
 
+  const picked: PlaceCandidate[] = [];
+  const push = (hit: PlaceCandidate) => {
+    if (picked.length >= 4) return;
+    if (!isValidCoord(hit.latitude, hit.longitude)) return;
+    if (!buildCountryMatches(hit.country, hint)) return;
+    if (picked.some((x) => distanceMeters(x.latitude, x.longitude, hit.latitude, hit.longitude) < 120)) {
+      return;
+    }
+    picked.push(hit);
+  };
+
+  // 1) Known landmark names in the photo text (including partial matches).
+  for (const landmarkHit of findLandmarkCandidates(joined, hint)) push(landmarkHit);
+
+  // 2) Cemetery shape pattern: find cemeteries near the known city.
+  if (cemeteryScene && !includeTiles && hint) {
+    const cems = await searchCemeteriesNear(hint, []).catch(() => [] as PlaceCandidate[]);
+    for (const c of cems) push(c);
+  }
+
+  // 3) Build text queries from OCR words, skipping the city/country hint itself.
   const queries: string[] = [];
   const addQuery = (q: string) => {
     const cleaned = q.trim();
@@ -280,6 +371,11 @@ async function runOcrPipeline(
     if (queries.some((x) => x.toLowerCase() === cleaned.toLowerCase())) return;
     queries.push(cleaned);
   };
+
+  if (cemeteryScene && hint) {
+    addQuery(`qəbiristanlıq ${hint.name !== hint.country ? hint.name : hint.country}`);
+    addQuery(`cemetery ${hint.name !== hint.country ? hint.name : hint.country}`);
+  }
 
   const hintWords = new Set<string>();
   if (hint) {
@@ -308,39 +404,60 @@ async function runOcrPipeline(
     const n = normalizeForMatch(word);
     if (word.length >= 5 && !isGenericWord(n) && !hintWords.has(n)) addQuery(word);
   }
+  if (hint) addQuery(hint.name);
 
-  const bias = hint && hint.lat !== 0 && hint.lon !== 0 ? { lat: hint.lat, lon: hint.lon } : undefined;
-  const searchQueries = queries.slice(0, 4);
+  const bias = hint && (hint.lat !== 0 || hint.lon !== 0) ? { lat: hint.lat, lon: hint.lon } : undefined;
+  const searchQueries = queries.slice(0, includeTiles ? 6 : 4);
   const settled = await Promise.allSettled(
     searchQueries.map((q) =>
       searchFreeMapDirect(q, hint?.name ?? '', hint?.country ?? '', bias, hint?.countryCode),
     ),
   );
 
-  const picked: PlaceCandidate[] = [];
   for (let i = 0; i < settled.length; i++) {
     const r = settled[i];
     const q = searchQueries[i];
     if (r.status !== 'fulfilled') continue;
     for (const hit of r.value) {
-      if (!isValidCoord(hit.latitude, hit.longitude)) continue;
-      if (!buildCountryMatches(hit.country, hint)) continue;
       const cityMatch = Boolean(
         hint?.name &&
           normalizeForMatch(`${hit.city} ${hit.displayName}`).includes(normalizeForMatch(hint.name)),
       );
       if (!hasDistinctiveOverlap(hit.name, q) && !cityMatch) continue;
-      const dup = picked.some(
-        (x) => distanceMeters(x.latitude, x.longitude, hit.latitude, hit.longitude) < 120,
-      );
-      if (!dup) picked.push(hit);
-      if (picked.length >= 4) break;
+      push(hit);
     }
-    if (picked.length >= 4) break;
   }
 
-  // If no specific landmark is found, but the photo clearly shows a city/country name, use it.
-  if (picked.length === 0 && hint && isValidCoord(hint.lat, hint.lon) && hint.lat !== 0) {
+  // Drop generic city-centre hits when a specific place was already found.
+  if (hint) {
+    const hintNorm = normalizeForMatch(hint.name);
+    const hasSpecific = picked.some(
+      (p) => p.radiusMeters <= 5000 && normalizeForMatch(p.name) !== hintNorm,
+    );
+    if (hasSpecific) {
+      for (let i = picked.length - 1; i >= 0; i--) {
+        if (
+          normalizeForMatch(picked[i].name) === hintNorm &&
+          picked[i].radiusMeters >= 10000
+        ) {
+          picked.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  // 4) Deep pass: if a cemetery is visible, search its layout in open map data.
+  if (picked.length === 0 && cemeteryScene && hint) {
+    const city = hint.name !== hint.country ? hint.name : hint.country;
+    const cems = await searchCemeteriesNear(hint, [`qəbiristanlıq ${city}`, `cemetery ${city}`]).catch(
+      () => [] as PlaceCandidate[],
+    );
+    for (const c of cems) push(c);
+  }
+
+  // 5) Final fallback: show the city/country centre when nothing specific matched.
+  if (picked.length === 0 && hint && isValidCoord(hint.lat, hint.lon) && (hint.lat !== 0 || hint.lon !== 0)) {
+    const isCountryOnly = hint.name === hint.country;
     picked.push({
       name: hint.name,
       displayName: [hint.name, hint.country]
@@ -350,13 +467,13 @@ async function runOcrPipeline(
       country: hint.country,
       latitude: hint.lat,
       longitude: hint.lon,
-      radiusMeters: 12000,
+      radiusMeters: isCountryOnly ? 180000 : 12000,
       source: 'photon',
-      queryUsed: hint.name,
+      queryUsed: manualHint ? 'manual_center' : 'center',
     });
   }
 
-  return { texts: allTexts, places: picked };
+  return { texts: allTexts, places: picked.slice(0, 4), hint };
 }
 
 export default function App() {
@@ -371,6 +488,10 @@ export default function App() {
   const [exifInfo, setExifInfo] = useState<ExifMetadata | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [lastFile, setLastFile] = useState<File | null>(null);
+  const [manualCountry, setManualCountry] = useState('');
+  const [manualCity, setManualCity] = useState('');
+  const [progressNote, setProgressNote] = useState('');
+  const [scanReport, setScanReport] = useState<PixelScanReport | null>(null);
 
   useEffect(() => {
     if (!isBusy) {
@@ -433,12 +554,14 @@ export default function App() {
     }
   };
 
-  const runAnalysis = async (file: File) => {
+  const runAnalysis = async (file: File, manual?: { country: string; city: string }) => {
     setIsBusy(true);
     setErrorText(null);
     setOutcome(null);
     setExifInfo(null);
     setSelectedIndex(0);
+    setScanReport(null);
+    setProgressNote('');
 
     try {
       const exif = await extractExifMetadata(file);
@@ -449,29 +572,72 @@ export default function App() {
         return;
       }
 
-      // 1) Try the AI server if it is available
+      setProgressNote('Piksellər yoxlanılır — binalar, naxışlar, yazılar…');
+
+      // Pixel-by-pixel scan, optional AI server and manual city/country hint run together.
+      const [pixelReport, visual, manualHint] = await Promise.all([
+        analyzePixels(file).catch(() => null),
+        locateViaApi(file),
+        resolvePlaceHint(manual?.city ?? '', manual?.country ?? '').catch(() => null),
+      ]);
+      setScanReport(pixelReport);
+
+      // 1) Server AI result when a backend is present
       let outcome: LocateOutcome | null = null;
-      const visual = await locateViaApi(file);
       if (visual) {
         const built = buildVisualOutcome(visual);
         if (built.candidates.length > 0) outcome = built;
       }
 
-      // 2) Static hosting (GitHub Pages) fallback: browser OCR + open-source Photon map
+      // 2) Fast browser-only pass: OCR + landmarks + open map search
+      let texts: string[] = [];
+      let hint: PlaceHint | null = manualHint;
       if (!outcome) {
-        const ocrResult = await runOcrPipeline(file).catch(() => ({ texts: [], places: [] }));
-        if (ocrResult.places.length > 0) {
-          outcome = buildOcrOutcome(ocrResult.places, ocrResult.texts);
-        } else if (ocrResult.texts.length > 0) {
-          setErrorText(
-            `Yer tapılmadı. Şəkildə oxunan yazılar: ${ocrResult.texts.slice(0, 6).join(' · ')}`,
-          );
-          return;
+        const quick = await runOcrPipeline(file, {
+          manualHint,
+          pixel: pixelReport,
+          includeTiles: false,
+          onProgress: setProgressNote,
+        }).catch(() => ({ texts: [], places: [], hint: manualHint }));
+        texts = quick.texts;
+        hint = quick.hint;
+        if (quick.places.length > 0) {
+          outcome = buildOcrOutcome(quick.places, quick.texts);
+        }
+      }
+
+      // 3) Automatic second pass: tiles, partial words, cemetery shapes, wider search
+      if (!outcome) {
+        setProgressNote('İkinci keçid: daha dərin axtarış…');
+        const deep = await runOcrPipeline(file, {
+          manualHint,
+          pixel: pixelReport,
+          includeTiles: true,
+          onProgress: setProgressNote,
+        }).catch(() => ({ texts: [], places: [], hint: manualHint }));
+        texts = Array.from(new Set([...texts, ...deep.texts]));
+        hint = deep.hint ?? hint;
+        if (deep.places.length > 0) {
+          outcome = buildOcrOutcome(deep.places, texts);
         }
       }
 
       if (!outcome) {
-        setErrorText('Şəkildə yer tapmağa kömək edəcək yazı və ya ipucu tapılmadı.');
+        if (pixelReport?.sceneType === 'cemetery') {
+          setErrorText(
+            manualHint || hint
+              ? 'Qəbiristanlıq görünür, amma uyğun yer tapılmadı. Şəhəri dəqiq yazıb yenidən axtarın.'
+              : 'Şəkildə qəbiristanlıq görünür. Aşağıda şəhər və ölkə yazıb yenidən axtarın.',
+          );
+        } else if (texts.length > 0) {
+          setErrorText(
+            `Yer tapılmadı. Şəkildə oxunan yazılar: ${texts.slice(0, 8).join(' · ')}`,
+          );
+        } else {
+          setErrorText(
+            'Şəkildə yer tapmağa kömək edəcək yazı və ya ipucu tapılmadı. Aşağıda şəhər və ölkə yazıb yenidən axtarın.',
+          );
+        }
         return;
       }
       setOutcome(outcome);
@@ -481,6 +647,7 @@ export default function App() {
       );
     } finally {
       setIsBusy(false);
+      setProgressNote('');
     }
   };
 
@@ -501,7 +668,7 @@ export default function App() {
     }
     setPreviewUrl(URL.createObjectURL(file));
     setLastFile(file);
-    void runAnalysis(file);
+    void runAnalysis(file, { country: manualCountry, city: manualCity });
   };
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -537,6 +704,8 @@ export default function App() {
     setExifInfo(null);
     setErrorText(null);
     setSelectedIndex(0);
+    setScanReport(null);
+    setProgressNote('');
   };
 
   const openPicker = () => fileInputRef.current?.click();
@@ -667,6 +836,7 @@ export default function App() {
                   {isBusy && (
                     <div className="absolute inset-0 bg-slate-950/35 overflow-hidden">
                       <div className="scan-dots" />
+                      <div className="pixel-scan-grid" />
                       <div className="scan-line" />
                       <div className="absolute inset-0 flex items-center justify-center">
                         <span className="w-14 h-14 rounded-full border-2 border-white/40 border-t-white animate-spin" />
@@ -702,7 +872,7 @@ export default function App() {
                         Axtarılır
                       </div>
                       <p className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
-                        {SCAN_STEPS[scanStep]}
+                        {progressNote || SCAN_STEPS[scanStep]}
                       </p>
                       <div className="h-1.5 w-full max-w-xs rounded-full bg-slate-100 overflow-hidden">
                         <div className="h-full w-full shimmer-bar rounded-full" />
@@ -784,6 +954,28 @@ export default function App() {
                           {outcome.summary}
                         </p>
                       )}
+                      {activeCandidate && (
+                        <dl className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 text-xs">
+                          <div className="rounded-xl bg-slate-50 px-3 py-2">
+                            <dt className="text-slate-400">Şəhər</dt>
+                            <dd className="font-semibold text-slate-800 break-words">
+                              {activeCandidate.city || '—'}
+                            </dd>
+                          </div>
+                          <div className="rounded-xl bg-slate-50 px-3 py-2">
+                            <dt className="text-slate-400">Ölkə</dt>
+                            <dd className="font-semibold text-slate-800 break-words">
+                              {activeCandidate.country || '—'}
+                            </dd>
+                          </div>
+                          <div className="rounded-xl bg-slate-50 px-3 py-2">
+                            <dt className="text-slate-400">Mərkəz</dt>
+                            <dd className="font-mono text-slate-800 break-words">
+                              {formatCoords(activeCandidate.latitude, activeCandidate.longitude)}
+                            </dd>
+                          </div>
+                        </dl>
+                      )}
                     </div>
                   ) : null}
                 </div>
@@ -823,6 +1015,21 @@ export default function App() {
               />
             </section>
 
+            {/* Pixel scan summary */}
+            {!isBusy && scanReport && (
+              <section className="rounded-3xl bg-white border border-slate-200 shadow-xl shadow-slate-900/5 px-5 py-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                <span className="font-semibold text-slate-800">Piksel analizi:</span>
+                <span>{scanReport.sceneLabel}</span>
+                <span>Bina {scanReport.buildingPercent}%</span>
+                <span>Yaşıllıq {scanReport.greenPercent}%</span>
+                <span>Səma {scanReport.skyPercent}%</span>
+                <span>Mətn {scanReport.textPercent}%</span>
+                <span className="text-slate-400">
+                  {scanReport.pixelsScanned.toLocaleString('az-AZ')} piksel
+                </span>
+              </section>
+            )}
+
             {/* Device / file metadata (EXIF) */}
             {exifInfo && !isBusy && exifRows.length > 0 && (
               <section className="rounded-3xl bg-white border border-slate-200 shadow-xl shadow-slate-900/5 p-5 sm:p-6 space-y-3">
@@ -851,6 +1058,82 @@ export default function App() {
             )}
           </>
         )}
+
+        {/* Optional manual country/city hints (at the bottom) */}
+        <section
+          className="rounded-3xl bg-white border border-slate-200 shadow-xl shadow-slate-900/5 p-5 sm:p-6 space-y-4"
+          aria-label="Əl ilə axtarış"
+        >
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">Əl ilə axtarış (istəyə bağlı)</h2>
+            <p className="text-xs text-slate-500 mt-1">
+              Bilmirsinizsə boş saxlayın. Ölkə və şəhər yazsanız, axtarış daha sürətli və dəqiq olar.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block">
+              <span className="block text-xs font-semibold text-slate-600 mb-1">Ölkə</span>
+              <input
+                list="country-list"
+                value={manualCountry}
+                onChange={(e) => setManualCountry(e.target.value)}
+                placeholder="Məsələn: Azərbaycan"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-sm focus:bg-white"
+              />
+            </label>
+            <label className="block">
+              <span className="block text-xs font-semibold text-slate-600 mb-1">Şəhər</span>
+              <input
+                list="city-list"
+                value={manualCity}
+                onChange={(e) => setManualCity(e.target.value)}
+                placeholder="Məsələn: Bakı"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-sm focus:bg-white"
+              />
+            </label>
+          </div>
+          <datalist id="country-list">
+            {KNOWN_COUNTRY_NAMES.map((name) => (
+              <option key={name} value={name} />
+            ))}
+          </datalist>
+          <datalist id="city-list">
+            {KNOWN_CITY_NAMES.map((name) => (
+              <option key={name} value={name} />
+            ))}
+          </datalist>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!lastFile || isBusy}
+              onClick={() => {
+                if (lastFile) {
+                  void runAnalysis(lastFile, { country: manualCountry, city: manualCity });
+                }
+              }}
+              className="inline-flex items-center gap-2 px-4 h-10 text-sm font-semibold text-white rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <Search className="w-4 h-4" aria-hidden="true" />
+              Yenidən axtar
+            </button>
+            {(manualCountry || manualCity) && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  setManualCountry('');
+                  setManualCity('');
+                }}
+                className="px-4 h-10 text-sm font-semibold text-slate-600 rounded-xl border border-slate-200 hover:bg-slate-50 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                Təmizlə
+              </button>
+            )}
+            {!lastFile && (
+              <span className="text-xs text-slate-400">Əvvəlcə şəkil seçin.</span>
+            )}
+          </div>
+        </section>
       </main>
     </div>
   );

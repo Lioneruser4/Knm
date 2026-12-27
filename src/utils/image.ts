@@ -6,7 +6,7 @@ export interface EncodedImagePayload {
   naturalHeight: number;
 }
 
-function loadImageElement(src: string): Promise<HTMLImageElement> {
+export function loadImageElement(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
@@ -16,7 +16,7 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
-function readFileAsDataUrl(file: File): Promise<string> {
+export function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -121,6 +121,41 @@ export async function prepareOcrCanvasDataUrls(file: File): Promise<string[]> {
     // Keep the first pass only
   }
 
+  return urls;
+}
+
+// Overlapping bands and halves give Tesseract a second chance at small or
+// half-hidden background lettering in corners and along the top/bottom edges.
+export async function prepareOcrTileDataUrls(file: File): Promise<string[]> {
+  const dataUrl = await readFileAsDataUrl(file);
+  const img = await loadImageElement(dataUrl);
+  const maxDim = 1800;
+  const ratio = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+  const w = Math.max(1, Math.round((img.naturalWidth || 1) * ratio));
+  const h = Math.max(1, Math.round((img.naturalHeight || 1) * ratio));
+
+  const boxes: Array<[number, number, number, number]> = [
+    [0, 0, w, Math.round(h * 0.45)],
+    [0, Math.round(h * 0.2), w, Math.round(h * 0.45)],
+    [0, Math.round(h * 0.55), w, Math.round(h * 0.45)],
+    [0, 0, Math.round(w * 0.6), h],
+    [Math.round(w * 0.4), 0, Math.round(w * 0.6), h],
+  ];
+
+  const urls: string[] = [];
+  for (const [sx, sy, sw, sh] of boxes) {
+    if (sw < 32 || sh < 32) continue;
+    const canvas = document.createElement('canvas');
+    canvas.width = sw;
+    canvas.height = sh;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) continue;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, sw, sh);
+    ctx.filter = 'contrast(1.5) saturate(0.1) grayscale(0.4)';
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+    urls.push(canvas.toDataURL('image/png'));
+  }
   return urls;
 }
 

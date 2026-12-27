@@ -397,7 +397,8 @@ export function LocationMap({
 
       {/* Radar scanning animation while locating */}
       {isLoading && (
-        <div className="pointer-events-none absolute inset-0 z-[395] flex items-center justify-center bg-slate-900/10">
+        <div className="pointer-events-none absolute inset-0 z-[395] flex items-center justify-center bg-slate-900/10 overflow-hidden">
+          <div className="radar-dots" />
           <div className="relative flex items-center justify-center">
             <span className="radar-ring" />
             <span className="radar-ring radar-ring-2" />

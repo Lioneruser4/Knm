@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
 import { Upload, X, AlertCircle, MapPin, RotateCcw, ImagePlus } from 'lucide-react';
 import type {
+  ExifMetadata,
   MapTarget,
   PlaceCandidate,
   PlaceSuggestion,
@@ -9,8 +10,16 @@ import type {
   VisualAnalysisResult,
 } from './types';
 import { extractExifMetadata } from './utils/exif';
-import { formatCoords, formatRadius, prepareImageForAnalysis } from './utils/image';
-import { runBrowserOcr, searchFreeMapDirect } from './utils/ocr';
+import { formatCoords, formatFileSize, formatRadius, prepareImageForAnalysis } from './utils/image';
+import {
+  buildCountryMatches,
+  findPlaceHint,
+  hasDistinctiveOverlap,
+  isGenericWord,
+  normalizeForMatch,
+  runBrowserOcr,
+  searchFreeMapDirect,
+} from './utils/ocr';
 import { LocationMap } from './components/LocationMap';
 
 interface LocateOutcome {
@@ -55,13 +64,51 @@ function distanceMeters(lat1: number, lon1: number, lat2: number, lon2: number):
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+function parseReverseAddress(data: {
+  display_name?: string;
+  address?: Record<string, string | undefined>;
+}): ReverseAddress {
+  const addr = data.address ?? {};
+  return {
+    displayName: data.display_name || '',
+    road: addr.road || addr.pedestrian || addr.footway || null,
+    neighbourhood: addr.neighbourhood || addr.quarter || null,
+    suburb: addr.suburb || addr.city_district || addr.town || null,
+    city: addr.city || addr.province || addr.municipality || addr.village || null,
+    state: addr.state || addr.region || null,
+    country: addr.country || null,
+    postcode: addr.postcode || null,
+  };
+}
+
 async function fetchReverseAddress(lat: number, lon: number): Promise<ReverseAddress | null> {
+  // 1) Server proxy when available
   try {
     const res = await fetch(
       `/api/reverse-geocode?lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lon))}`,
     );
+    if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        return parseReverseAddress(await res.json());
+      }
+    }
+  } catch {
+    // Fall through to direct OpenStreetMap lookup
+  }
+
+  // 2) Direct Nominatim call (works on static hosting like GitHub Pages)
+  try {
+    const url = new URL('https://nominatim.openstreetmap.org/reverse');
+    url.searchParams.set('format', 'jsonv2');
+    url.searchParams.set('lat', String(lat));
+    url.searchParams.set('lon', String(lon));
+    url.searchParams.set('zoom', '18');
+    url.searchParams.set('addressdetails', '1');
+    url.searchParams.set('accept-language', 'az');
+    const res = await fetch(url.toString(), { headers: { Accept: 'application/json' } });
     if (!res.ok) return null;
-    return (await res.json()) as ReverseAddress;
+    return parseReverseAddress(await res.json());
   } catch {
     return null;
   }
@@ -74,7 +121,7 @@ function buildExifOutcome(address: ReverseAddress | null, lat: number, lon: numb
     address?.suburb ||
     address?.city ||
     address?.country ||
-    'Naməlum yer';
+    'GPS koordinatı';
   const subtitleParts = [
     address?.suburb && address.suburb !== title ? address.suburb : null,
     address?.city && address.city !== title ? address.city : null,
@@ -83,7 +130,7 @@ function buildExifOutcome(address: ReverseAddress | null, lat: number, lon: numb
 
   return {
     title,
-    subtitle: subtitleParts.join(', ') || 'GPS məlumatı ilə dəqiq təyin olundu',
+    subtitle: subtitleParts.join(', ') || formatCoords(lat, lon),
     candidates: [
       {
         label: title,
@@ -223,35 +270,93 @@ async function runOcrPipeline(
   file: File,
 ): Promise<{ texts: string[]; places: PlaceCandidate[] }> {
   const ocr = await runBrowserOcr(file);
-  const searchPool = Array.from(
-    new Set([
-      ...ocr.phrases.slice(0, 5),
-      ...ocr.words.filter((w) => w.length >= 5).slice(0, 4),
-    ]),
-  ).slice(0, 5);
+  const allTexts = Array.from(new Set([...ocr.lines, ...ocr.phrases, ...ocr.words])).slice(0, 24);
+  const hint = findPlaceHint([ocr.rawText, ...allTexts].join(' '));
 
-  const allHits: PlaceCandidate[] = [];
-  if (searchPool.length > 0) {
-    const results = await Promise.allSettled(
-      searchPool.map((q) => searchFreeMapDirect(q)),
-    );
-    for (const r of results) {
-      if (r.status === 'fulfilled') allHits.push(...r.value);
+  const queries: string[] = [];
+  const addQuery = (q: string) => {
+    const cleaned = q.trim();
+    if (cleaned.length < 3) return;
+    if (queries.some((x) => x.toLowerCase() === cleaned.toLowerCase())) return;
+    queries.push(cleaned);
+  };
+
+  const hintWords = new Set<string>();
+  if (hint) {
+    for (const w of `${hint.name} ${hint.country}`.split(/\s+/)) {
+      const n = normalizeForMatch(w);
+      if (n) hintWords.add(n);
     }
   }
 
-  const deduped: PlaceCandidate[] = [];
-  for (const h of allHits) {
-    if (!isValidCoord(h.latitude, h.longitude)) continue;
-    const dup = deduped.some(
-      (x) => distanceMeters(x.latitude, x.longitude, h.latitude, h.longitude) < 120,
-    );
-    if (!dup) deduped.push(h);
-    if (deduped.length >= 4) break;
+  const isUsefulPhrase = (phrase: string) => {
+    const tokens = phrase
+      .split(' ')
+      .map((t) => normalizeForMatch(t))
+      .filter((t) => t && !isGenericWord(t));
+    if (tokens.length === 0) return false;
+    return tokens.some((t) => !hintWords.has(t));
+  };
+
+  for (const line of ocr.lines) {
+    if (isUsefulPhrase(line)) addQuery(line);
+  }
+  for (const phrase of ocr.phrases) {
+    if (isUsefulPhrase(phrase)) addQuery(phrase);
+  }
+  for (const word of ocr.words) {
+    const n = normalizeForMatch(word);
+    if (word.length >= 5 && !isGenericWord(n) && !hintWords.has(n)) addQuery(word);
   }
 
-  const texts = Array.from(new Set([...ocr.phrases, ...ocr.words])).slice(0, 20);
-  return { texts, places: deduped };
+  const bias = hint && hint.lat !== 0 && hint.lon !== 0 ? { lat: hint.lat, lon: hint.lon } : undefined;
+  const searchQueries = queries.slice(0, 4);
+  const settled = await Promise.allSettled(
+    searchQueries.map((q) =>
+      searchFreeMapDirect(q, hint?.name ?? '', hint?.country ?? '', bias, hint?.countryCode),
+    ),
+  );
+
+  const picked: PlaceCandidate[] = [];
+  for (let i = 0; i < settled.length; i++) {
+    const r = settled[i];
+    const q = searchQueries[i];
+    if (r.status !== 'fulfilled') continue;
+    for (const hit of r.value) {
+      if (!isValidCoord(hit.latitude, hit.longitude)) continue;
+      if (!buildCountryMatches(hit.country, hint)) continue;
+      const cityMatch = Boolean(
+        hint?.name &&
+          normalizeForMatch(`${hit.city} ${hit.displayName}`).includes(normalizeForMatch(hint.name)),
+      );
+      if (!hasDistinctiveOverlap(hit.name, q) && !cityMatch) continue;
+      const dup = picked.some(
+        (x) => distanceMeters(x.latitude, x.longitude, hit.latitude, hit.longitude) < 120,
+      );
+      if (!dup) picked.push(hit);
+      if (picked.length >= 4) break;
+    }
+    if (picked.length >= 4) break;
+  }
+
+  // If no specific landmark is found, but the photo clearly shows a city/country name, use it.
+  if (picked.length === 0 && hint && isValidCoord(hint.lat, hint.lon) && hint.lat !== 0) {
+    picked.push({
+      name: hint.name,
+      displayName: [hint.name, hint.country]
+        .filter((x, idx, arr) => x && arr.indexOf(x) === idx)
+        .join(', '),
+      city: hint.name,
+      country: hint.country,
+      latitude: hint.lat,
+      longitude: hint.lon,
+      radiusMeters: 12000,
+      source: 'photon',
+      queryUsed: hint.name,
+    });
+  }
+
+  return { texts: allTexts, places: picked };
 }
 
 export default function App() {
@@ -263,6 +368,7 @@ export default function App() {
   const [scanStep, setScanStep] = useState(0);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<LocateOutcome | null>(null);
+  const [exifInfo, setExifInfo] = useState<ExifMetadata | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [lastFile, setLastFile] = useState<File | null>(null);
 
@@ -331,10 +437,12 @@ export default function App() {
     setIsBusy(true);
     setErrorText(null);
     setOutcome(null);
+    setExifInfo(null);
     setSelectedIndex(0);
 
     try {
       const exif = await extractExifMetadata(file);
+      setExifInfo(exif);
       if (exif.hasGps && exif.latitude !== null && exif.longitude !== null) {
         const address = await fetchReverseAddress(exif.latitude, exif.longitude);
         setOutcome(buildExifOutcome(address, exif.latitude, exif.longitude));
@@ -426,6 +534,7 @@ export default function App() {
     setPreviewUrl(null);
     setLastFile(null);
     setOutcome(null);
+    setExifInfo(null);
     setErrorText(null);
     setSelectedIndex(0);
   };
@@ -434,6 +543,38 @@ export default function App() {
 
   const isSure = Boolean(outcome && outcome.confidence === 'high');
   const showCandidateList = Boolean(outcome && !isSure && outcome.candidates.length > 1);
+
+  const exifRows: Array<{ label: string; value: string }> = [];
+  if (exifInfo) {
+    exifRows.push({
+      label: 'Fayl',
+      value: `${exifInfo.fileName} (${formatFileSize(exifInfo.fileSizeBytes)})`,
+    });
+    const camera = [exifInfo.cameraMake, exifInfo.cameraModel].filter(Boolean).join(' ');
+    if (camera) exifRows.push({ label: 'Cihaz', value: camera });
+    if (exifInfo.lensModel) exifRows.push({ label: 'Obyektiv', value: exifInfo.lensModel });
+    if (exifInfo.dateTime) exifRows.push({ label: 'Çəkilmə tarixi', value: exifInfo.dateTime });
+    if (exifInfo.width && exifInfo.height) {
+      exifRows.push({ label: 'Ölçü', value: `${exifInfo.width} × ${exifInfo.height} px` });
+    }
+    const exposure = [
+      exifInfo.focalLength,
+      exifInfo.fNumber,
+      exifInfo.exposureTime,
+      exifInfo.iso ? `ISO ${exifInfo.iso}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    if (exposure) exifRows.push({ label: 'Kamera ayarları', value: exposure });
+    if (exifInfo.altitude !== null) exifRows.push({ label: 'Yüksəklik', value: `${exifInfo.altitude} m` });
+    if (exifInfo.hasGps && exifInfo.latitude !== null && exifInfo.longitude !== null) {
+      exifRows.push({
+        label: 'GPS',
+        value: `${exifInfo.latitude.toFixed(5)}, ${exifInfo.longitude.toFixed(5)}`,
+      });
+    }
+    if (exifInfo.software) exifRows.push({ label: 'Proqram', value: exifInfo.software });
+  }
 
   return (
     <div
@@ -524,7 +665,8 @@ export default function App() {
                     className="absolute inset-0 w-full h-full object-cover"
                   />
                   {isBusy && (
-                    <div className="absolute inset-0 bg-slate-950/30 overflow-hidden">
+                    <div className="absolute inset-0 bg-slate-950/35 overflow-hidden">
+                      <div className="scan-dots" />
                       <div className="scan-line" />
                       <div className="absolute inset-0 flex items-center justify-center">
                         <span className="w-14 h-14 rounded-full border-2 border-white/40 border-t-white animate-spin" />
@@ -680,6 +822,33 @@ export default function App() {
                 isLoading={isBusy}
               />
             </section>
+
+            {/* Device / file metadata (EXIF) */}
+            {exifInfo && !isBusy && exifRows.length > 0 && (
+              <section className="rounded-3xl bg-white border border-slate-200 shadow-xl shadow-slate-900/5 p-5 sm:p-6 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-slate-900">Cihaz və fayl məlumatı</h2>
+                  <span
+                    className={`text-xs font-semibold ${
+                      exifInfo.hasGps ? 'text-emerald-600' : 'text-slate-400'
+                    }`}
+                  >
+                    {exifInfo.hasGps ? 'GPS mövcuddur' : 'GPS yoxdur'}
+                  </span>
+                </div>
+                <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 text-xs">
+                  {exifRows.map((row) => (
+                    <div
+                      key={row.label}
+                      className="flex items-start justify-between gap-3 py-1.5 border-b border-slate-100"
+                    >
+                      <dt className="text-slate-500 shrink-0">{row.label}</dt>
+                      <dd className="text-slate-800 font-mono text-right break-all">{row.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </section>
+            )}
           </>
         )}
       </main>

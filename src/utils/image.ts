@@ -73,26 +73,60 @@ export async function prepareImageForAnalysis(file: File): Promise<EncodedImageP
   };
 }
 
-export async function prepareOcrCanvasDataUrl(file: File): Promise<string> {
+export async function prepareOcrCanvasDataUrls(file: File): Promise<string[]> {
   const dataUrl = await readFileAsDataUrl(file);
   const img = await loadImageElement(dataUrl);
-  const maxDim = 2200;
+  const maxDim = 2400;
   const ratio = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
   const targetWidth = Math.max(1, Math.round((img.naturalWidth || 1) * ratio));
   const targetHeight = Math.max(1, Math.round((img.naturalHeight || 1) * ratio));
 
-  const canvas = document.createElement('canvas');
-  canvas.width = targetWidth;
-  canvas.height = targetHeight;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return dataUrl;
+  const makeCanvas = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetWidth, targetHeight);
+    return { canvas, ctx };
+  };
 
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, targetWidth, targetHeight);
-  // Slight grayscale + contrast lift helps Tesseract read faint background signs
-  ctx.filter = 'contrast(1.25) saturate(0.2)';
-  ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-  return canvas.toDataURL('image/png');
+  const base = makeCanvas();
+  if (!base) return [dataUrl];
+
+  // Pass 1: lifted contrast + grayscale helps Tesseract read faint background signs
+  base.ctx.filter = 'contrast(1.4) saturate(0.15) grayscale(0.35)';
+  base.ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+  const urls = [base.canvas.toDataURL('image/png')];
+
+  // Pass 2: thresholded black/white copy for large low-contrast lettering
+  try {
+    const bin = makeCanvas();
+    if (bin) {
+      bin.ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+      const imgData = bin.ctx.getImageData(0, 0, targetWidth, targetHeight);
+      const d = imgData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        const v = gray > 135 ? 255 : 0;
+        d[i] = v;
+        d[i + 1] = v;
+        d[i + 2] = v;
+      }
+      bin.ctx.putImageData(imgData, 0, 0);
+      urls.push(bin.canvas.toDataURL('image/png'));
+    }
+  } catch {
+    // Keep the first pass only
+  }
+
+  return urls;
+}
+
+export async function prepareOcrCanvasDataUrl(file: File): Promise<string> {
+  const urls = await prepareOcrCanvasDataUrls(file);
+  return urls[0];
 }
 
 export function formatCoords(lat: number, lon: number): string {

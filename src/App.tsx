@@ -5,6 +5,7 @@ import type {
   ExifMetadata,
   MapTarget,
   PixelScanReport,
+  NearbyPhoto,
   PlaceCandidate,
   PlaceSuggestion,
   ReverseAddress,
@@ -16,10 +17,14 @@ import {
   KNOWN_CITY_NAMES,
   KNOWN_COUNTRY_NAMES,
   buildCountryMatches,
+  detectDeviceWatermark,
+  detectLicensePlates,
   findLandmarkCandidates,
   findPartialPlaceHint,
   findPlaceHint,
+  findTowerCandidates,
   hasDistinctiveOverlap,
+  hintFromCountryCode,
   isGenericWord,
   normalizeForMatch,
   resolvePlaceHint,
@@ -27,8 +32,9 @@ import {
   searchCemeteriesNear,
   searchFreeMapDirect,
 } from './utils/ocr';
-import type { PlaceHint } from './utils/ocr';
+import type { DetectedPlate, PlaceHint } from './utils/ocr';
 import { analyzePixels } from './utils/pixelScan';
+import { searchNearbyPhotos } from './utils/nearby';
 import { LocationMap } from './components/LocationMap';
 
 interface LocateOutcome {
@@ -263,6 +269,7 @@ function reasonForCandidate(p: PlaceCandidate): string {
 function buildOcrOutcome(
   places: PlaceCandidate[],
   texts: string[],
+  extras?: { plates?: DetectedPlate[]; deviceWatermark?: string | null },
 ): LocateOutcome {
   const candidates: PlaceSuggestion[] = [];
   for (const p of places) {
@@ -312,13 +319,26 @@ function buildOcrOutcome(
     honestNote = 'Şəkildəki diziliş qəbiristanlığa uyğundur; yaxınlıqdakı qəbiristanlıqlar göstərilir.';
   }
 
+  const summaryParts: string[] = [];
+  if (texts.length > 0) summaryParts.push(`Oxunan yazılar: ${texts.slice(0, 8).join(' · ')}`);
+  if (extras?.plates?.length) {
+    summaryParts.push(
+      `Nömrə nişanı: ${extras.plates
+        .map((p) => (p.country ? `${p.plate} (${p.country})` : p.plate))
+        .join(' · ')}`,
+    );
+  }
+  if (extras?.deviceWatermark) {
+    summaryParts.push(`Şəkildəki cihaz izi: ${extras.deviceWatermark}`);
+  }
+
   return {
     title: primary?.label || 'Naməlum yer',
     subtitle: [primary?.city, primary?.country].filter(Boolean).join(', '),
     candidates,
     confidence,
     confidenceLabel,
-    summary: texts.length > 0 ? `Oxunan yazılar: ${texts.slice(0, 8).join(' · ')}` : '',
+    summary: summaryParts.join(' · '),
     honestNote,
     isExif: false,
   };
@@ -331,15 +351,28 @@ interface PipelineOptions {
   onProgress?: (label: string) => void;
 }
 
+interface PipelineExtras {
+  texts: string[];
+  places: PlaceCandidate[];
+  hint: PlaceHint | null;
+  plates: DetectedPlate[];
+  deviceWatermark: string | null;
+}
+
 async function runOcrPipeline(
   file: File,
   options: PipelineOptions,
-): Promise<{ texts: string[]; places: PlaceCandidate[]; hint: PlaceHint | null }> {
+): Promise<PipelineExtras> {
   const { manualHint, pixel, includeTiles, onProgress } = options;
   const ocr = await runBrowserOcr(file, { includeTiles, onProgress });
   const allTexts = Array.from(new Set([...ocr.lines, ...ocr.phrases, ...ocr.words])).slice(0, 30);
   const joined = [ocr.rawText, ...allTexts].join(' ');
-  const ocrHint = findPlaceHint(joined) ?? findPartialPlaceHint(joined);
+  // Licence plates and a burned-in phone watermark are clues too.
+  const plates = detectLicensePlates(ocr.rawText || allTexts.join('\n'));
+  const deviceWatermark = detectDeviceWatermark(joined);
+  const plateCountry = plates.find((p) => p.countryCode);
+  const plateHint = plateCountry ? hintFromCountryCode(plateCountry.countryCode) : null;
+  const ocrHint = findPlaceHint(joined) ?? plateHint ?? findPartialPlaceHint(joined);
   const hint = manualHint ?? ocrHint;
   const cemeteryScene = pixel?.sceneType === 'cemetery';
 
@@ -356,6 +389,9 @@ async function runOcrPipeline(
 
   // 1) Known landmark names in the photo text (including partial matches).
   for (const landmarkHit of findLandmarkCandidates(joined, hint)) push(landmarkHit);
+
+  // 1b) Tower silhouette in the skyline (twin/triplet towers) + country hint.
+  for (const towerHit of findTowerCandidates(pixel?.towerPeaks ?? 0, hint)) push(towerHit);
 
   // 2) Cemetery shape pattern: find cemeteries near the known city.
   if (cemeteryScene && !includeTiles && hint) {
@@ -473,7 +509,7 @@ async function runOcrPipeline(
     });
   }
 
-  return { texts: allTexts, places: picked.slice(0, 4), hint };
+  return { texts: allTexts, places: picked.slice(0, 4), hint, plates, deviceWatermark };
 }
 
 export default function App() {
@@ -492,6 +528,10 @@ export default function App() {
   const [manualCity, setManualCity] = useState('');
   const [progressNote, setProgressNote] = useState('');
   const [scanReport, setScanReport] = useState<PixelScanReport | null>(null);
+  const [plates, setPlates] = useState<DetectedPlate[]>([]);
+  const [deviceWatermark, setDeviceWatermark] = useState<string | null>(null);
+  const [nearbyPhotos, setNearbyPhotos] = useState<NearbyPhoto[]>([]);
+  const [nearbyState, setNearbyState] = useState<'idle' | 'loading' | 'done' | 'empty'>('idle');
 
   useEffect(() => {
     if (!isBusy) {
@@ -511,6 +551,34 @@ export default function App() {
       }
     };
   }, [previewUrl]);
+
+  // Nearby photos of the located area (Wikimedia Commons geo search, no API key).
+  useEffect(() => {
+    if (!outcome || isBusy) {
+      setNearbyPhotos([]);
+      setNearbyState('idle');
+      return;
+    }
+    const primary = outcome.candidates[Math.min(Math.max(0, selectedIndex), outcome.candidates.length - 1)];
+    if (!primary) return;
+    let cancelled = false;
+    setNearbyPhotos([]);
+    setNearbyState('loading');
+    const radius = primary.radiusMeters <= 500 ? 400 : 1500;
+    searchNearbyPhotos(primary.latitude, primary.longitude, radius)
+      .then((photos) => {
+        if (cancelled) return;
+        setNearbyPhotos(photos);
+        setNearbyState(photos.length > 0 ? 'done' : 'empty');
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setNearbyState('empty');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [outcome, selectedIndex, isBusy]);
 
   const mapTargets = useMemo<MapTarget[]>(() => {
     if (!outcome) return [];
@@ -562,6 +630,8 @@ export default function App() {
     setSelectedIndex(0);
     setScanReport(null);
     setProgressNote('');
+    setPlates([]);
+    setDeviceWatermark(null);
 
     try {
       const exif = await extractExifMetadata(file);
@@ -589,24 +659,40 @@ export default function App() {
         if (built.candidates.length > 0) outcome = built;
       }
 
-      // 2) Fast browser-only pass: OCR + landmarks + open map search
+      // 2) Fast browser-only pass: OCR + plates + landmarks + open map search
+      const emptyExtras: PipelineExtras = {
+        texts: [],
+        places: [],
+        hint: manualHint,
+        plates: [],
+        deviceWatermark: null,
+      };
       let texts: string[] = [];
       let hint: PlaceHint | null = manualHint;
+      let allPlates: DetectedPlate[] = [];
+      let watermark: string | null = null;
       if (!outcome) {
         const quick = await runOcrPipeline(file, {
           manualHint,
           pixel: pixelReport,
           includeTiles: false,
           onProgress: setProgressNote,
-        }).catch(() => ({ texts: [], places: [], hint: manualHint }));
+        }).catch(() => emptyExtras);
         texts = quick.texts;
         hint = quick.hint;
+        allPlates = quick.plates;
+        watermark = quick.deviceWatermark;
+        setPlates(allPlates);
+        setDeviceWatermark(watermark);
         if (quick.places.length > 0) {
-          outcome = buildOcrOutcome(quick.places, quick.texts);
+          outcome = buildOcrOutcome(quick.places, quick.texts, {
+            plates: allPlates,
+            deviceWatermark: watermark,
+          });
         }
       }
 
-      // 3) Automatic second pass: tiles, partial words, cemetery shapes, wider search
+      // 3) Automatic second pass: tiles, partial words, plates, towers, cemetery shapes
       if (!outcome) {
         setProgressNote('İkinci keçid: daha dərin axtarış…');
         const deep = await runOcrPipeline(file, {
@@ -614,24 +700,41 @@ export default function App() {
           pixel: pixelReport,
           includeTiles: true,
           onProgress: setProgressNote,
-        }).catch(() => ({ texts: [], places: [], hint: manualHint }));
+        }).catch(() => ({ ...emptyExtras, hint: hint ?? manualHint }));
         texts = Array.from(new Set([...texts, ...deep.texts]));
         hint = deep.hint ?? hint;
+        const known = new Set(allPlates.map((p) => p.plate));
+        allPlates = [...allPlates, ...deep.plates.filter((p) => !known.has(p.plate))];
+        watermark = watermark ?? deep.deviceWatermark;
+        setPlates(allPlates);
+        setDeviceWatermark(watermark);
         if (deep.places.length > 0) {
-          outcome = buildOcrOutcome(deep.places, texts);
+          outcome = buildOcrOutcome(deep.places, texts, {
+            plates: allPlates,
+            deviceWatermark: watermark,
+          });
         }
       }
 
       if (!outcome) {
+        const plateLine = allPlates.length
+          ? ` Nömrə nişanı: ${allPlates
+              .map((p) => (p.country ? `${p.plate} (${p.country})` : p.plate))
+              .join(' · ')}.`
+          : '';
         if (pixelReport?.sceneType === 'cemetery') {
           setErrorText(
             manualHint || hint
               ? 'Qəbiristanlıq görünür, amma uyğun yer tapılmadı. Şəhəri dəqiq yazıb yenidən axtarın.'
               : 'Şəkildə qəbiristanlıq görünür. Aşağıda şəhər və ölkə yazıb yenidən axtarın.',
           );
-        } else if (texts.length > 0) {
+        } else if (texts.length > 0 || plateLine) {
           setErrorText(
-            `Yer tapılmadı. Şəkildə oxunan yazılar: ${texts.slice(0, 8).join(' · ')}`,
+            `Yer tapılmadı.${texts.length ? ` Şəkildə oxunan yazılar: ${texts.slice(0, 8).join(' · ')}.` : ''}${plateLine}`,
+          );
+        } else if (pixelReport?.towerLabel) {
+          setErrorText(
+            `Şəkildə ${pixelReport.towerLabel.toLowerCase()} görünür, amma ölkə bəlli deyil. Aşağıda şəhər və ölkə yazıb yenidən axtarın.`,
           );
         } else {
           setErrorText(
@@ -706,6 +809,8 @@ export default function App() {
     setSelectedIndex(0);
     setScanReport(null);
     setProgressNote('');
+    setPlates([]);
+    setDeviceWatermark(null);
   };
 
   const openPicker = () => fileInputRef.current?.click();
@@ -715,6 +820,9 @@ export default function App() {
 
   const exifRows: Array<{ label: string; value: string }> = [];
   if (exifInfo) {
+    if (deviceWatermark) {
+      exifRows.push({ label: 'Şəkildəki cihaz izi', value: deviceWatermark });
+    }
     exifRows.push({
       label: 'Fayl',
       value: `${exifInfo.fileName} (${formatFileSize(exifInfo.fileSizeBytes)})`,
@@ -743,6 +851,12 @@ export default function App() {
       });
     }
     if (exifInfo.software) exifRows.push({ label: 'Proqram', value: exifInfo.software });
+  }
+  for (const plate of plates) {
+    exifRows.push({
+      label: 'Nömrə nişanı',
+      value: plate.country ? `${plate.plate} (${plate.country})` : plate.plate,
+    });
   }
 
   return (
@@ -1012,8 +1126,66 @@ export default function App() {
                 onSelectTarget={setSelectedIndex}
                 hasActivePhoto={Boolean(previewUrl)}
                 isLoading={isBusy}
+                photos={!isBusy ? nearbyPhotos : []}
               />
             </section>
+
+            {/* Other photos of the located area (Wikimedia Commons + Google Maps) */}
+            {!isBusy && activeCandidate && (
+              <section
+                className="rounded-3xl bg-white border border-slate-200 shadow-xl shadow-slate-900/5 p-5 sm:p-6 space-y-4"
+                aria-label="Ərazinin digər şəkilləri"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">Bu ərazidən başqa şəkillər</h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {activeCandidate.label}
+                      {activeCandidate.city ? ` · ${activeCandidate.city}` : ''}
+                    </p>
+                  </div>
+                  <a
+                    href={`https://www.google.com/maps/search/?api=1&query=${activeCandidate.latitude.toFixed(6)},${activeCandidate.longitude.toFixed(6)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 h-8 text-xs font-semibold text-slate-700 rounded-lg border border-slate-200 hover:bg-slate-50"
+                  >
+                    Google Maps-da aç
+                  </a>
+                </div>
+                {nearbyState === 'loading' ? (
+                  <p className="text-xs text-slate-500">Ərazinin şəkilləri axtarılır…</p>
+                ) : nearbyPhotos.length > 0 ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                    {nearbyPhotos.map((photo, idx) => (
+                      <a
+                        key={`${photo.pageUrl}-${idx}`}
+                        href={photo.pageUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="group block rounded-xl overflow-hidden border border-slate-200 bg-slate-50 hover:border-indigo-400 transition-colors"
+                      >
+                        <img
+                          src={photo.thumbUrl}
+                          alt={photo.title}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          className="w-full aspect-[4/3] object-cover"
+                        />
+                        <span className="block px-2 py-1.5 text-[11px] font-medium text-slate-700 truncate">
+                          {photo.title}
+                        </span>
+                      </a>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    Bu nöqtə üçün açıq mənbədə yaxın şəkil tapılmadı. Google Maps düyməsi ilə
+                    ərazinin şəkillərinə baxa bilərsiniz.
+                  </p>
+                )}
+              </section>
+            )}
 
             {/* Pixel scan summary */}
             {!isBusy && scanReport && (
@@ -1021,9 +1193,13 @@ export default function App() {
                 <span className="font-semibold text-slate-800">Piksel analizi:</span>
                 <span>{scanReport.sceneLabel}</span>
                 <span>Bina {scanReport.buildingPercent}%</span>
+                <span>Naxış {scanReport.patternPercent}%</span>
                 <span>Yaşıllıq {scanReport.greenPercent}%</span>
                 <span>Səma {scanReport.skyPercent}%</span>
                 <span>Mətn {scanReport.textPercent}%</span>
+                {scanReport.towerLabel && (
+                  <span className="font-semibold text-indigo-700">{scanReport.towerLabel}</span>
+                )}
                 <span className="text-slate-400">
                   {scanReport.pixelsScanned.toLocaleString('az-AZ')} piksel
                 </span>

@@ -74,9 +74,19 @@ export interface PixelScanReport {
   stonePercent: number;
   edgePercent: number;
   textPercent: number;
+  patternPercent: number;
+  towerPeaks: number;
+  towerLabel: string;
   cemeteryScore: number;
   keywords: string[];
   summary: string;
+}
+
+export interface NearbyPhoto {
+  title: string;
+  thumbUrl: string;
+  pageUrl: string;
+  author: string;
 }
 
 export interface VisualClue {

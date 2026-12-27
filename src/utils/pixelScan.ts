@@ -160,6 +160,49 @@ export async function analyzePixels(file: File): Promise<PixelScanReport> {
     }
   }
 
+  // Skyline: for every column find the first non-sky cell from the top.
+  // Tall, narrow shapes that rise above the average mark towers (twin/triplet peaks).
+  let towerPeaks = 0;
+  let towerLabel = '';
+  if (skyCells / cells >= 0.05) {
+    const heights = new Array<number>(cols).fill(0);
+    for (let cx = 0; cx < cols; cx++) {
+      for (let cy = 0; cy < rows; cy++) {
+        if (kinds[cy * cols + cx] !== 'sky') {
+          heights[cx] = rows - cy;
+          break;
+        }
+      }
+    }
+    const sorted = [...heights].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)] || 0;
+    const minHeight = Math.max(4, Math.round(rows * 0.28), Math.round(median * 1.35));
+    const win = Math.max(1, Math.round(cols / 18));
+    const peaks: number[] = [];
+    for (let cx = win; cx < cols - win; cx++) {
+      const h = heights[cx];
+      if (h < minHeight) continue;
+      let isPeak = true;
+      for (let k = 1; k <= win; k++) {
+        if (heights[cx - k] > h || heights[cx + k] > h) {
+          isPeak = false;
+          break;
+        }
+      }
+      if (!isPeak) continue;
+      if (peaks.length === 0 || cx - peaks[peaks.length - 1] > win) {
+        peaks.push(cx);
+      } else if (h > heights[peaks[peaks.length - 1]]) {
+        peaks[peaks.length - 1] = cx;
+      }
+    }
+    towerPeaks = Math.min(4, peaks.length);
+    if (towerPeaks === 2) towerLabel = 'İkiz qüllə silueti';
+    else if (towerPeaks === 3) towerLabel = 'Üç qüllə silueti';
+    else if (towerPeaks >= 4) towerLabel = 'Çoxqülləli siluet';
+    else if (towerPeaks === 1) towerLabel = 'Bir qüllə silueti';
+  }
+
   const greenFrac = greenPx / total;
   const skyFrac = skyPx / total;
   const blueFrac = bluePx / total;
@@ -205,6 +248,7 @@ export async function analyzePixels(file: File): Promise<PixelScanReport> {
   else if (sceneType === 'building') keywords.push('bina');
   else if (sceneType === 'nature') keywords.push('park');
   else if (sceneType === 'water') keywords.push('sahil');
+  if (towerPeaks >= 2) keywords.push('qüllə');
 
   const buildingPercent = Math.round(clamp01(structuralFrac * 0.7 + stoneFrac * 0.5) * 100);
   const greenPercent = Math.round(greenFrac * 100);
@@ -212,6 +256,7 @@ export async function analyzePixels(file: File): Promise<PixelScanReport> {
   const stonePercent = Math.round(stoneFrac * 100);
   const edgePercent = Math.round(edgeFrac * 100);
   const textPercent = Math.round((textCells / cells) * 100);
+  const patternPercent = Math.round((structuralCells / cells) * 100);
 
   return {
     width,
@@ -226,8 +271,11 @@ export async function analyzePixels(file: File): Promise<PixelScanReport> {
     stonePercent,
     edgePercent,
     textPercent,
+    patternPercent,
+    towerPeaks,
+    towerLabel,
     cemeteryScore: Math.round(cemeteryScore * 100) / 100,
     keywords,
-    summary: `Piksel analizi: ${total.toLocaleString('az-AZ')} piksel, ${cells} sahə yoxlanıldı. ${sceneLabels[sceneType]}. Bina ${buildingPercent}%, yaşıllıq ${greenPercent}%, səma ${skyPercent}%.`,
+    summary: `Piksel analizi: ${total.toLocaleString('az-AZ')} piksel, ${cells} sahə yoxlanıldı. ${sceneLabels[sceneType]}. Bina ${buildingPercent}%, naxış ${patternPercent}%, yaşıllıq ${greenPercent}%, səma ${skyPercent}%${towerLabel ? `. ${towerLabel}` : ''}.`,
   };
 }

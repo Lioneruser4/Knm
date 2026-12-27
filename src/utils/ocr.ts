@@ -54,6 +54,10 @@ const COUNTRY_CAPITALS: Record<string, [number, number]> = {
   de: [52.52, 13.405],
   es: [40.4168, -3.7038],
   nl: [52.3676, 4.9041],
+  my: [3.139, 101.6869],
+  pl: [52.2297, 21.0122],
+  at: [48.2082, 16.3738],
+  be: [50.8503, 4.3517],
 };
 
 const KNOWN_PLACES: Array<{
@@ -134,6 +138,10 @@ const COUNTRY_ALIASES: Array<{ name: string; code: string; aliases: string[] }> 
   { name: 'Almaniya', code: 'de', aliases: ['almaniya', 'germany', 'deutschland'] },
   { name: 'İspaniya', code: 'es', aliases: ['ispaniya', 'spain', 'espana'] },
   { name: 'Niderland', code: 'nl', aliases: ['niderland', 'hollandiya', 'netherlands', 'holland'] },
+  { name: 'Malayziya', code: 'my', aliases: ['malayziya', 'malaysia'] },
+  { name: 'Polşa', code: 'pl', aliases: ['polsa', 'poland', 'polska'] },
+  { name: 'Avstriya', code: 'at', aliases: ['avstriya', 'austria', 'osterreich'] },
+  { name: 'Belçika', code: 'be', aliases: ['belcika', 'belgium', 'belgie'] },
 ];
 
 // Well-known landmarks. A photo can show only part of their name (a head or a
@@ -147,6 +155,7 @@ const KNOWN_LANDMARKS: Array<{
   lon: number;
   radiusMeters: number;
   aliases: string[];
+  tower?: boolean;
 }> = [
   {
     name: 'Dövlət Bayrağı Meydanı',
@@ -160,13 +169,26 @@ const KNOWN_LANDMARKS: Array<{
   { name: 'Qız Qalası', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3664, lon: 49.8372, radiusMeters: 90, aliases: ['qiz qalasi', 'maiden tower', 'kiz kulesi'] },
   { name: 'İçərişəhər', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3667, lon: 49.8352, radiusMeters: 350, aliases: ['iceriseher', 'iceri seher', 'icherisheher', 'old city baku', 'old city'] },
   { name: 'Heydər Əliyev Mərkəzi', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3958, lon: 49.8677, radiusMeters: 160, aliases: ['heyder eliyev merkezi', 'heydar aliyev center', 'heydar aliyev centre'] },
-  { name: 'Alov Qüllələri', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3606, lon: 49.8347, radiusMeters: 130, aliases: ['alov qulleleri', 'alov qulleleri', 'flame towers', 'flame tower'] },
+  { name: 'Alov Qüllələri', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3606, lon: 49.8347, radiusMeters: 130,     aliases: ['alov qulleleri', 'alov qullaleri', 'flame towers', 'flame tower', 'alov qulle', 'flame'],
+    tower: true,
+  },
+  {
+    name: 'Petronas İkiz Qüllələri',
+    city: 'Kuala Lumpur',
+    country: 'Malayziya',
+    countryCode: 'my',
+    lat: 3.1579,
+    lon: 101.7116,
+    radiusMeters: 140,
+    aliases: ['petronas', 'petronas towers', 'petronas twin towers', 'petronas ikiz qulleleri', 'twin towers kuala lumpur'],
+    tower: true,
+  },
   { name: 'Dənizkənarı Milli Park', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3683, lon: 49.8467, radiusMeters: 900, aliases: ['denizkenari milli park', 'baki bulvari', 'baku boulevard', 'baku bulvar', 'deniz kenari'] },
   { name: 'Azadlıq Meydanı', city: 'Bakı', country: 'Azərbaycan', countryCode: 'az', lat: 40.3719, lon: 49.8539, radiusMeters: 160, aliases: ['azadliq meydani', 'azadlig meydani', 'freedom square baku'] },
-  { name: 'Eiffel Qülləsi', city: 'Paris', country: 'Fransa', countryCode: 'fr', lat: 48.8584, lon: 2.2945, radiusMeters: 120, aliases: ['eiffel qullesi', 'eiffel tower', 'eyfel qullesi', 'eyfel tower', 'eiffel', 'eyfel'] },
+  { name: 'Eiffel Qülləsi', city: 'Paris', country: 'Fransa', countryCode: 'fr', lat: 48.8584, lon: 2.2945, radiusMeters: 120, aliases: ['eiffel qullesi', 'eiffel tower', 'eyfel qullesi', 'eyfel tower', 'eiffel', 'eyfel'], tower: true },
   { name: 'Kolizey', city: 'Roma', country: 'İtaliya', countryCode: 'it', lat: 41.8902, lon: 12.4922, radiusMeters: 120, aliases: ['kolizey', 'colosseum', 'coliseum'] },
   { name: 'Tac Mahal', city: 'Aqra', country: 'Hindistan', countryCode: 'in', lat: 27.1751, lon: 78.0421, radiusMeters: 150, aliases: ['tac mahal', 'taj mahal'] },
-  { name: 'Bürc Xəlifə', city: 'Dubay', country: 'Birləşmiş Ərəb Əmirlikləri', countryCode: 'ae', lat: 25.1972, lon: 55.2744, radiusMeters: 130, aliases: ['burc xelife', 'burj khalifa', 'burj dubai'] },
+  { name: 'Bürc Xəlifə', city: 'Dubay', country: 'Birləşmiş Ərəb Əmirlikləri', countryCode: 'ae', lat: 25.1972, lon: 55.2744, radiusMeters: 130, aliases: ['burc xelife', 'burj khalifa', 'burj dubai'], tower: true },
   { name: 'Azadlıq Heykəli', city: 'Nyu-York', country: 'ABŞ', countryCode: 'us', lat: 40.6892, lon: -74.0445, radiusMeters: 120, aliases: ['azadliq heykeli', 'statue of liberty'] },
   { name: 'Biq Ben', city: 'London', country: 'Böyük Britaniya', countryCode: 'gb', lat: 51.5007, lon: -0.1246, radiusMeters: 100, aliases: ['biq ben', 'big ben'] },
   { name: 'Kreml', city: 'Moskva', country: 'Rusiya', countryCode: 'ru', lat: 55.752, lon: 37.6175, radiusMeters: 300, aliases: ['kreml', 'kremlin', 'moskva kremli'] },
@@ -372,6 +394,149 @@ export function findLandmarkCandidates(text: string, hint: PlaceHint | null): Pl
       source: 'landmark' as const,
       queryUsed: 'landmark',
     }));
+}
+
+export interface DetectedPlate {
+  plate: string;
+  country: string;
+  countryCode: string;
+}
+
+/** Builds a country-level hint from an ISO country code (used by plate and tower clues). */
+export function hintFromCountryCode(code: string): PlaceHint | null {
+  const entry = COUNTRY_ALIASES.find((c) => c.code === code);
+  if (!entry) return null;
+  const cap = COUNTRY_CAPITALS[entry.code] ?? [0, 0];
+  return { name: entry.name, country: entry.name, countryCode: entry.code, lat: cap[0], lon: cap[1] };
+}
+
+// Licence plates carry a country strip (AZ, TR, RUS, GE, ...) and a numeric layout.
+// A plate can be the only readable clue in a photo, so its country becomes a hint.
+const PLATE_COUNTRY_TOKENS: Record<string, string> = {
+  AZ: 'az',
+  TR: 'tr',
+  RUS: 'ru',
+  RUSSIA: 'ru',
+  GE: 'ge',
+  IR: 'ir',
+  KZ: 'kz',
+  UA: 'ua',
+  USA: 'us',
+  UAE: 'ae',
+  PL: 'pl',
+  D: 'de',
+  A: 'at',
+  B: 'be',
+  F: 'fr',
+  I: 'it',
+  NL: 'nl',
+};
+
+export function detectLicensePlates(text: string): DetectedPlate[] {
+  const upper = text.toUpperCase();
+  if (!upper) return [];
+  const found: DetectedPlate[] = [];
+  const seen = new Set<string>();
+  const push = (plate: string, countryCode: string | null) => {
+    const key = plate.replace(/\s+/g, ' ').trim();
+    if (seen.has(key)) return;
+    seen.add(key);
+    const code = countryCode ?? '';
+    const entry = code ? COUNTRY_ALIASES.find((c) => c.code === code) : null;
+    found.push({ plate: key, countryCode: code, country: entry?.name ?? '' });
+  };
+
+  // Country strip token nearest to a plate-shaped string.
+  const stripCode = (index: number): string | null => {
+    const window = upper.slice(Math.max(0, index - 26), index + 26);
+    const tokens = window.match(/\b[A-Z]{1,5}\b/g) ?? [];
+    for (const token of tokens) {
+      const code = PLATE_COUNTRY_TOKENS[token];
+      if (code) return code;
+    }
+    return null;
+  };
+
+  // Azerbaijani layout: 2 digits + 2 letters + 3 digits (e.g. 90 AA 123 / 10-XA-100)
+  const azLayout = /\b(\d{2})[\s-]?([A-Z]{2})[\s-]?(\d{3})\b/g;
+  for (const m of upper.matchAll(azLayout)) {
+    const idx = m.index ?? 0;
+    const strip = stripCode(idx);
+    const code = strip ?? (/\bAZ\b/.test(upper) ? 'az' : null);
+    push(`${m[1]} ${m[2]} ${m[3]}`, code);
+  }
+
+  // Turkish layout: province code 01-81 + 1-3 letters + 2-4 digits
+  const trLayout = /\b(0[1-9]|[1-7][0-9]|8[01])[\s-]?([A-Z]{1,3})[\s-]?(\d{2,4})\b/g;
+  for (const m of upper.matchAll(trLayout)) {
+    const idx = m.index ?? 0;
+    const strip = stripCode(idx);
+    if (strip !== 'tr' && !/\bTR\b/.test(upper)) continue;
+    push(`${m[1]} ${m[2]} ${m[3]}`, 'tr');
+  }
+
+  // Russian layout: letter + 3 digits + 2 letters + region
+  const ruLayout = /\b([A-Z])\s?(\d{3})\s?([A-Z]{2})\s?(\d{2,3})\b/g;
+  for (const m of upper.matchAll(ruLayout)) {
+    push(`${m[1]}${m[2]}${m[3]} ${m[4]}`, 'ru');
+  }
+
+  // Georgian layout: 3 letters + 3 digits
+  const geLayout = /\b([A-Z]{3})\s?(\d{3})\b/g;
+  for (const m of upper.matchAll(geLayout)) {
+    const idx = m.index ?? 0;
+    if (stripCode(idx) !== 'ge' && !/\bGE\b/.test(upper)) continue;
+    push(`${m[1]} ${m[2]}`, 'ge');
+  }
+
+  return found.slice(0, 4);
+}
+
+// Phone/camera watermark that is burned into the picture ("HUAWEI P40", "Shot on iPhone", ...).
+const DEVICE_BRANDS: Array<{ label: string; pattern: RegExp }> = [
+  { label: 'Huawei', pattern: /\bhuawei\b/i },
+  { label: 'Honor', pattern: /\bhonor\b/i },
+  { label: 'Xiaomi / Redmi', pattern: /\b(xiaomi|redmi|poco)\b/i },
+  { label: 'Samsung Galaxy', pattern: /\b(samsung|galaxy)\b/i },
+  { label: 'iPhone', pattern: /\b(iphone|shot on iphone|apple)\b/i },
+  { label: 'OPPO', pattern: /\boppo\b/i },
+  { label: 'vivo', pattern: /\bvivo\b/i },
+  { label: 'realme', pattern: /\brealme\b/i },
+  { label: 'OnePlus', pattern: /\boneplus\b/i },
+  { label: 'Google Pixel', pattern: /\b(pixel|google pixel)\b/i },
+  { label: 'Nothing', pattern: /\bnothing phone\b/i },
+  { label: 'GoPro', pattern: /\bgopro\b/i },
+  { label: 'DJI', pattern: /\bdji\b/i },
+  { label: 'Canon', pattern: /\bcanon\b/i },
+  { label: 'Nikon', pattern: /\bnikon\b/i },
+  { label: 'Sony', pattern: /\bsony\b/i },
+  { label: 'Fujifilm', pattern: /\bfujifilm\b/i },
+];
+
+export function detectDeviceWatermark(text: string): string | null {
+  for (const brand of DEVICE_BRANDS) {
+    if (brand.pattern.test(text)) return brand.label;
+  }
+  return null;
+}
+
+/** Picks tower landmarks of the hinted country when the skyline shows tower peaks. */
+export function findTowerCandidates(
+  towerPeaks: number,
+  hint: PlaceHint | null,
+): PlaceCandidate[] {
+  if (towerPeaks < 2 || !hint) return [];
+  return KNOWN_LANDMARKS.filter((l) => l.tower && l.countryCode === hint.countryCode).map((l) => ({
+    name: l.name,
+    displayName: [l.name, l.city, l.country].filter(Boolean).join(', '),
+    city: l.city,
+    country: l.country,
+    latitude: l.lat,
+    longitude: l.lon,
+    radiusMeters: l.radiusMeters,
+    source: 'landmark' as const,
+    queryUsed: 'landmark',
+  }));
 }
 
 function findCountryByName(countryText: string): { name: string; code: string } | null {

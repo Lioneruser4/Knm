@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { Crosshair, Compass, ExternalLink } from 'lucide-react';
-import type { MapLayerKey, MapTarget } from '../types';
+import type { MapLayerKey, MapTarget, NearbyPhoto } from '../types';
 import { formatRawCoords } from '../utils/image';
 
 interface LocationMapProps {
@@ -11,6 +11,7 @@ interface LocationMapProps {
   onSelectTarget: (index: number) => void;
   hasActivePhoto: boolean;
   isLoading: boolean;
+  photos?: NearbyPhoto[];
 }
 
 const TILE_LAYERS: Record<
@@ -115,11 +116,13 @@ export function LocationMap({
   onSelectTarget,
   hasActivePhoto,
   isLoading,
+  photos,
 }: LocationMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const overlayGroupRef = useRef<L.LayerGroup | null>(null);
+  const photosGroupRef = useRef<L.LayerGroup | null>(null);
   const onSelectRef = useRef(onSelectTarget);
   onSelectRef.current = onSelectTarget;
   const fallbackUsedRef = useRef(false);
@@ -168,6 +171,7 @@ export function LocationMap({
     });
 
     const overlays = L.layerGroup().addTo(map);
+    const photoLayer = L.layerGroup().addTo(map);
 
     map.on('moveend', () => {
       const center = map.getCenter();
@@ -177,6 +181,7 @@ export function LocationMap({
     mapRef.current = map;
     tileLayerRef.current = baseLayer;
     overlayGroupRef.current = overlays;
+    photosGroupRef.current = photoLayer;
 
     // Guarantee Leaflet computes real pixel size after flex/iframe layout settles
     const timers = [
@@ -197,6 +202,7 @@ export function LocationMap({
       mapRef.current = null;
       tileLayerRef.current = null;
       overlayGroupRef.current = null;
+      photosGroupRef.current = null;
     };
   }, []);
 
@@ -285,6 +291,57 @@ export function LocationMap({
       duration: 0.65,
     });
   }, [targets, activeIndex]);
+
+  // Photos of the same area shown as small round thumbnails around the pin.
+  useEffect(() => {
+    const map = mapRef.current;
+    const group = photosGroupRef.current;
+    if (!map || !group) return;
+    group.clearLayers();
+    const active = targets.length > 0 ? targets[Math.min(Math.max(0, activeIndex), targets.length - 1)] : null;
+    if (!active || !photos || photos.length === 0) return;
+
+    const total = photos.length;
+    photos.forEach((photo, i) => {
+      // Spread thumbnails on a small ring around the target so they do not cover the pin.
+      const angle = (i / total) * Math.PI * 2;
+      const ring = Math.max(0.00035, active.radiusMeters / 111000) * 1.15;
+      const lat = active.latitude + Math.cos(angle) * ring;
+      const lon = active.longitude + (Math.sin(angle) * ring) / Math.max(0.2, Math.cos((active.latitude * Math.PI) / 180));
+      const icon = L.divIcon({
+        className: 'nearby-photo-pin',
+        html: `<div style="width:44px;height:44px;border-radius:9999px;overflow:hidden;border:2.5px solid #ffffff;box-shadow:0 2px 8px rgba(15,23,42,0.35);background:#e2e8f0;"><img src="${photo.thumbUrl}" alt="" referrerpolicy="no-referrer" style="width:100%;height:100%;object-fit:cover;display:block;" /></div>`,
+        iconSize: [44, 44],
+        iconAnchor: [22, 22],
+        popupAnchor: [0, -24],
+      });
+      const marker = L.marker([lat, lon], { icon, zIndexOffset: 500 }).addTo(group);
+      const popup = document.createElement('div');
+      popup.style.maxWidth = '220px';
+      const link = document.createElement('a');
+      link.href = photo.pageUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.style.display = 'block';
+      const img = document.createElement('img');
+      img.src = photo.thumbUrl;
+      img.alt = photo.title;
+      img.referrerPolicy = 'no-referrer';
+      img.style.width = '100%';
+      img.style.borderRadius = '8px';
+      img.style.display = 'block';
+      link.appendChild(img);
+      const caption = document.createElement('div');
+      caption.textContent = photo.title;
+      caption.style.fontSize = '12px';
+      caption.style.fontWeight = '600';
+      caption.style.color = '#0f172a';
+      caption.style.marginTop = '6px';
+      popup.appendChild(link);
+      popup.appendChild(caption);
+      marker.bindPopup(popup, { closeButton: false });
+    });
+  }, [photos, targets, activeIndex]);
 
   const activeTarget =
     targets.length > 0

@@ -1,9 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
 import { Upload, X, AlertCircle, MapPin, RotateCcw, ImagePlus } from 'lucide-react';
-import type { MapTarget, PlaceSuggestion, ReverseAddress, VisualAnalysisResult } from './types';
+import type {
+  MapTarget,
+  PlaceCandidate,
+  PlaceSuggestion,
+  ReverseAddress,
+  VisualAnalysisResult,
+} from './types';
 import { extractExifMetadata } from './utils/exif';
 import { formatCoords, formatRadius, prepareImageForAnalysis } from './utils/image';
+import { runBrowserOcr, searchFreeMapDirect } from './utils/ocr';
 import { LocationMap } from './components/LocationMap';
 
 interface LocateOutcome {
@@ -180,6 +187,73 @@ function buildVisualOutcome(visual: VisualAnalysisResult): LocateOutcome {
   };
 }
 
+function buildOcrOutcome(places: PlaceCandidate[], texts: string[]): LocateOutcome {
+  const candidates: PlaceSuggestion[] = [];
+  for (const p of places) {
+    if (candidates.length >= 4) break;
+    if (!isValidCoord(p.latitude, p.longitude)) continue;
+    if (candidates.some((c) => distanceMeters(c.latitude, c.longitude, p.latitude, p.longitude) < 120)) {
+      continue;
+    }
+    candidates.push({
+      label: p.name,
+      city: p.city,
+      country: p.country,
+      latitude: p.latitude,
+      longitude: p.longitude,
+      radiusMeters: p.radiusMeters,
+      reason: 'Şəkildəki yazı ilə uyğunlaşdı',
+      source: p.source,
+    });
+  }
+  const primary = candidates[0];
+  return {
+    title: primary?.label || 'Naməlum yer',
+    subtitle: [primary?.city, primary?.country].filter(Boolean).join(', '),
+    candidates,
+    confidence: 'medium',
+    confidenceLabel: 'Şəkildəki yazı ilə tapıldı',
+    summary: texts.length > 0 ? `Oxunan yazılar: ${texts.slice(0, 8).join(' · ')}` : '',
+    honestNote: 'Yer şəkildəki yazılar və açıq xəritə (OpenStreetMap) ilə tapıldı.',
+    isExif: false,
+  };
+}
+
+async function runOcrPipeline(
+  file: File,
+): Promise<{ texts: string[]; places: PlaceCandidate[] }> {
+  const ocr = await runBrowserOcr(file);
+  const searchPool = Array.from(
+    new Set([
+      ...ocr.phrases.slice(0, 5),
+      ...ocr.words.filter((w) => w.length >= 5).slice(0, 4),
+    ]),
+  ).slice(0, 5);
+
+  const allHits: PlaceCandidate[] = [];
+  if (searchPool.length > 0) {
+    const results = await Promise.allSettled(
+      searchPool.map((q) => searchFreeMapDirect(q)),
+    );
+    for (const r of results) {
+      if (r.status === 'fulfilled') allHits.push(...r.value);
+    }
+  }
+
+  const deduped: PlaceCandidate[] = [];
+  for (const h of allHits) {
+    if (!isValidCoord(h.latitude, h.longitude)) continue;
+    const dup = deduped.some(
+      (x) => distanceMeters(x.latitude, x.longitude, h.latitude, h.longitude) < 120,
+    );
+    if (!dup) deduped.push(h);
+    if (deduped.length >= 4) break;
+  }
+
+  const texts = Array.from(new Set([...ocr.phrases, ...ocr.words])).slice(0, 20);
+  return { texts, places: deduped };
+}
+
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -228,6 +302,31 @@ export default function App() {
     mapTargets.length > 0 ? Math.min(Math.max(0, selectedIndex), mapTargets.length - 1) : 0;
   const activeCandidate = outcome ? outcome.candidates[safeIndex] : null;
 
+  const locateViaApi = async (file: File): Promise<VisualAnalysisResult | null> => {
+    try {
+      const encoded = await prepareImageForAnalysis(file);
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 45000);
+      const response = await fetch('/api/locate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: encoded.base64,
+          mimeType: encoded.mimeType,
+        }),
+        signal: controller.signal,
+      }).finally(() => window.clearTimeout(timer));
+      if (!response.ok) return null;
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return null;
+      const data = await response.json().catch(() => null);
+      if (!data || typeof data !== 'object') return null;
+      return data as VisualAnalysisResult;
+    } catch {
+      return null;
+    }
+  };
+
   const runAnalysis = async (file: File) => {
     setIsBusy(true);
     setErrorText(null);
@@ -242,22 +341,32 @@ export default function App() {
         return;
       }
 
-      const encoded = await prepareImageForAnalysis(file);
-      const response = await fetch('/api/locate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: encoded.base64,
-          mimeType: encoded.mimeType,
-        }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(
-          typeof data?.error === 'string' ? data.error : 'Yer tapılmadı. Yenidən cəhd edin.',
-        );
+      // 1) Try the AI server if it is available
+      let outcome: LocateOutcome | null = null;
+      const visual = await locateViaApi(file);
+      if (visual) {
+        const built = buildVisualOutcome(visual);
+        if (built.candidates.length > 0) outcome = built;
       }
-      setOutcome(buildVisualOutcome(data as VisualAnalysisResult));
+
+      // 2) Static hosting (GitHub Pages) fallback: browser OCR + open-source Photon map
+      if (!outcome) {
+        const ocrResult = await runOcrPipeline(file).catch(() => ({ texts: [], places: [] }));
+        if (ocrResult.places.length > 0) {
+          outcome = buildOcrOutcome(ocrResult.places, ocrResult.texts);
+        } else if (ocrResult.texts.length > 0) {
+          setErrorText(
+            `Yer tapılmadı. Şəkildə oxunan yazılar: ${ocrResult.texts.slice(0, 6).join(' · ')}`,
+          );
+          return;
+        }
+      }
+
+      if (!outcome) {
+        setErrorText('Şəkildə yer tapmağa kömək edəcək yazı və ya ipucu tapılmadı.');
+        return;
+      }
+      setOutcome(outcome);
     } catch (err) {
       setErrorText(
         err instanceof Error ? err.message : 'Şəkil analiz olunarkən xəta baş verdi.',

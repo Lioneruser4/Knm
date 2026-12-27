@@ -232,6 +232,67 @@ export async function searchFreeMapDirect(
     }),
   );
 
+  // Also query OpenStreetMap Nominatim directly (CORS-friendly, works on static hosting)
+  await Promise.allSettled(
+    variants.map(async (q) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const url = new URL('https://nominatim.openstreetmap.org/search');
+        url.searchParams.set('format', 'jsonv2');
+        url.searchParams.set('limit', '4');
+        url.searchParams.set('addressdetails', '1');
+        url.searchParams.set('accept-language', 'az');
+        url.searchParams.set('q', q);
+        const res = await fetch(url.toString(), {
+          signal: controller.signal,
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as Array<{
+          name?: string;
+          display_name?: string;
+          lat?: string;
+          lon?: string;
+          addresstype?: string;
+          address?: Record<string, string | undefined>;
+        }>;
+
+        for (const item of data ?? []) {
+          const lat = Number(item.lat);
+          const lon = Number(item.lon);
+          if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+          const addr = item.address ?? {};
+          const name = (item.name || item.display_name?.split(',')[0] || addr.road || '').trim();
+          if (!name) continue;
+          const dedupeKey = `${name.toLowerCase()}|${lat.toFixed(3)}|${lon.toFixed(3)}`;
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
+
+          const city = (addr.city || addr.province || addr.town || addr.county || '').trim();
+          const country = (addr.country || '').trim();
+
+          allHits.push({
+            name,
+            displayName: item.display_name || [name, city, country].filter(Boolean).join(', '),
+            city,
+            country,
+            latitude: lat,
+            longitude: lon,
+            radiusMeters:
+              item.addresstype === 'city' || item.addresstype === 'state' ? 12000 : 180,
+            source: 'nominatim',
+            queryUsed: q,
+          });
+        }
+      } catch {
+        // Ignore individual network failures
+      } finally {
+        clearTimeout(timer);
+      }
+    }),
+  );
+
   // Rank hits prioritizing city/country hints and query token overlap
   const tokens = normalizeForMatch(query)
     .split(' ')

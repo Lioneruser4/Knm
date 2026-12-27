@@ -67,7 +67,18 @@ export interface AlternativeLocation {
   longitude: number;
   radiusMeters: number;
   reason: string;
-  source?: 'ai' | 'photon' | 'nominatim';
+  source?: 'ai' | 'photon' | 'nominatim' | 'overpass';
+}
+
+export interface PlaceSuggestion {
+  label: string;
+  city: string;
+  country: string;
+  latitude: number;
+  longitude: number;
+  radiusMeters: number;
+  reason: string;
+  source?: 'ai' | 'photon' | 'nominatim' | 'overpass';
 }
 
 export interface VisualAnalysisResult {
@@ -84,6 +95,7 @@ export interface VisualAnalysisResult {
   summary: string;
   clues: VisualClue[];
   alternatives: AlternativeLocation[];
+  candidates?: PlaceSuggestion[];
   detectedTexts: string[];
   searchQueries: string[];
   verifiedPlaces: PlaceCandidate[];

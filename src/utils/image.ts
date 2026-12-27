@@ -59,8 +59,8 @@ export async function prepareImageForAnalysis(file: File): Promise<EncodedImageP
   const dataUrl = await readFileAsDataUrl(file);
   const img = await loadImageElement(dataUrl);
 
-  // 1600px @ 0.88 balances sharp architectural/signage detail with fast analysis
-  const analysisDataUrl = renderToJpegDataUrl(img, 1600, 0.88);
+  // 1280px @ 0.82 keeps architecture/signage detail sharp while uploading fast
+  const analysisDataUrl = renderToJpegDataUrl(img, 1280, 0.82);
   const thumbnailDataUrl = renderToJpegDataUrl(img, 260, 0.78);
   const base64 = analysisDataUrl.replace(/^data:image\/jpeg;base64,/, '');
 

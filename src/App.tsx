@@ -1,26 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
-import { Upload, X, Search, AlertCircle } from 'lucide-react';
-import type {
-  AnalysisMode,
-  AnalysisRecord,
-  ExifMetadata,
-  MapTarget,
-  PlaceCandidate,
-  ReverseAddress,
-  VisualAnalysisResult,
-} from './types';
+import { Upload, X, AlertCircle, MapPin, RotateCcw, ImagePlus } from 'lucide-react';
+import type { MapTarget, PlaceSuggestion, ReverseAddress, VisualAnalysisResult } from './types';
 import { extractExifMetadata } from './utils/exif';
-import { formatFileSize, prepareImageForAnalysis } from './utils/image';
-import { runBrowserOcr, searchFreeMapDirect } from './utils/ocr';
+import { formatCoords, formatRadius, prepareImageForAnalysis } from './utils/image';
 import { LocationMap } from './components/LocationMap';
-import { ResultPanel } from './components/ResultPanel';
-import { HistoryView } from './components/HistoryView';
 
-type TabKey = 'analyze' | 'history';
+interface LocateOutcome {
+  title: string;
+  subtitle: string;
+  candidates: PlaceSuggestion[];
+  confidence: 'high' | 'medium' | 'low';
+  confidenceLabel: string;
+  summary: string;
+  honestNote: string;
+  isExif: boolean;
+}
 
-const STORAGE_KEY = 'konum_izci_history_v2';
-const MAX_HISTORY_ITEMS = 15;
 const ACCEPTED_TYPES = new Set([
   'image/jpeg',
   'image/jpg',
@@ -31,30 +27,25 @@ const ACCEPTED_TYPES = new Set([
   'image/heif',
 ]);
 
-function loadHistory(): AnalysisRecord[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as AnalysisRecord[]) : [];
-  } catch {
-    return [];
-  }
+const SCAN_STEPS = [
+  'Şəkil analiz olunur…',
+  'Binalar, siluet və yazılar araşdırılır…',
+  'Açıq mənbəli xəritələrdə yoxlanılır…',
+];
+
+function isValidCoord(lat: number, lon: number): boolean {
+  return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
 }
 
-function saveHistory(items: AnalysisRecord[]): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(items.slice(0, MAX_HISTORY_ITEMS)));
-  } catch {
-    // Ignore storage quota errors cleanly
-  }
-}
-
-function createId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+function distanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 async function fetchReverseAddress(lat: number, lon: number): Promise<ReverseAddress | null> {
@@ -69,115 +60,148 @@ async function fetchReverseAddress(lat: number, lon: number): Promise<ReverseAdd
   }
 }
 
-async function searchPlacesSmart(
-  query: string,
-  cityHint: string,
-  countryHint: string,
-): Promise<PlaceCandidate[]> {
-  // Prefer direct Photon CORS lookup first (API-free, works on GitHub Pages too!)
-  const direct = await searchFreeMapDirect(query, cityHint, countryHint);
-  if (direct.length > 0) return direct;
-
-  // Fallback to server proxy which combines Photon + OSM Nominatim
-  try {
-    const url = new URL('/api/search-places', window.location.origin);
-    url.searchParams.set('q', query);
-    if (cityHint) url.searchParams.set('city', cityHint);
-    if (countryHint) url.searchParams.set('country', countryHint);
-    const res = await fetch(url.toString());
-    if (!res.ok) return [];
-    const data = (await res.json()) as { places?: PlaceCandidate[] };
-    return Array.isArray(data.places) ? data.places : [];
-  } catch {
-    return [];
-  }
-}
-
-function buildExifTitle(address: ReverseAddress | null): { title: string; subtitle: string } {
-  if (!address) {
-    return {
-      title: 'GPS Koordinatı Bulundu',
-      subtitle: 'Fotoğrafın gömülü konum verisinden okundu',
-    };
-  }
+function buildExifOutcome(address: ReverseAddress | null, lat: number, lon: number): LocateOutcome {
   const title =
-    address.road ||
-    address.neighbourhood ||
-    address.suburb ||
-    address.city ||
-    address.country ||
-    'GPS Koordinatı Bulundu';
+    address?.road ||
+    address?.neighbourhood ||
+    address?.suburb ||
+    address?.city ||
+    address?.country ||
+    'Naməlum yer';
   const subtitleParts = [
-    address.suburb && address.suburb !== title ? address.suburb : null,
-    address.city && address.city !== title ? address.city : null,
-    address.country && address.country !== title ? address.country : null,
+    address?.suburb && address.suburb !== title ? address.suburb : null,
+    address?.city && address.city !== title ? address.city : null,
+    address?.country && address.country !== title ? address.country : null,
   ].filter(Boolean);
+
   return {
     title,
-    subtitle: subtitleParts.join(', ') || 'EXIF verisinden doğrudan tespit',
+    subtitle: subtitleParts.join(', ') || 'GPS məlumatı ilə dəqiq təyin olundu',
+    candidates: [
+      {
+        label: title,
+        city: address?.city || '',
+        country: address?.country || '',
+        latitude: lat,
+        longitude: lon,
+        radiusMeters: 35,
+        reason: 'GPS',
+        source: 'ai',
+      },
+    ],
+    confidence: 'high',
+    confidenceLabel: 'Dəqiq GPS',
+    summary: '',
+    honestNote: '',
+    isExif: true,
   };
 }
 
-function buildVisualTitle(visual: VisualAnalysisResult): { title: string; subtitle: string } {
-  const title =
-    visual.landmark ||
-    visual.district ||
-    visual.city ||
-    visual.country ||
-    'Konum tespit edilemedi';
-  const subtitleParts = [
-    visual.district && visual.district !== title ? visual.district : null,
-    visual.city && visual.city !== title ? visual.city : null,
-    visual.country && visual.country !== title ? visual.country : null,
-  ].filter(Boolean);
-  return {
-    title,
-    subtitle: subtitleParts.join(', '),
-  };
-}
-
-function dedupeTargets(targets: MapTarget[]): MapTarget[] {
-  const out: MapTarget[] = [];
-  for (const t of targets) {
-    const dup = out.some(
-      (existing) =>
-        Math.abs(existing.latitude - t.latitude) < 0.0008 &&
-        Math.abs(existing.longitude - t.longitude) < 0.0008 &&
-        existing.label.toLowerCase() === t.label.toLowerCase(),
+function buildVisualOutcome(visual: VisualAnalysisResult): LocateOutcome {
+  const candidates: PlaceSuggestion[] = [];
+  const push = (s: PlaceSuggestion) => {
+    if (candidates.length >= 4) return;
+    if (!isValidCoord(s.latitude, s.longitude)) return;
+    const dup = candidates.some(
+      (c) => distanceMeters(c.latitude, c.longitude, s.latitude, s.longitude) < 120,
     );
-    if (!dup) out.push(t);
+    if (!dup) candidates.push(s);
+  };
+
+  if (visual.latitude !== null && visual.longitude !== null) {
+    push({
+      label: visual.landmark || visual.district || visual.city || visual.country || 'Naməlum yer',
+      city: visual.city,
+      country: visual.country,
+      latitude: visual.latitude,
+      longitude: visual.longitude,
+      radiusMeters: visual.radiusMeters,
+      reason: visual.confidenceLabel,
+      source: 'ai',
+    });
   }
-  return out;
+
+  for (const c of visual.candidates ?? []) {
+    push({
+      label: c.label,
+      city: c.city,
+      country: c.country,
+      latitude: c.latitude,
+      longitude: c.longitude,
+      radiusMeters: c.radiusMeters,
+      reason: c.reason,
+      source: c.source,
+    });
+  }
+  for (const a of visual.alternatives ?? []) {
+    push({
+      label: a.label,
+      city: a.city,
+      country: a.country,
+      latitude: a.latitude,
+      longitude: a.longitude,
+      radiusMeters: a.radiusMeters,
+      reason: a.reason,
+      source: a.source,
+    });
+  }
+  for (const p of visual.verifiedPlaces ?? []) {
+    push({
+      label: p.name,
+      city: p.city,
+      country: p.country,
+      latitude: p.latitude,
+      longitude: p.longitude,
+      radiusMeters: p.radiusMeters,
+      reason: 'Xəritə ilə uyğunlaşdı',
+      source: p.source,
+    });
+  }
+
+  const primary = candidates[0];
+  const subtitleParts = [
+    visual.city && visual.city !== primary?.label ? visual.city : null,
+    visual.country && visual.country !== primary?.label ? visual.country : null,
+  ].filter(Boolean);
+
+  return {
+    title: primary?.label || visual.landmark || visual.city || visual.country || 'Naməlum yer',
+    subtitle:
+      subtitleParts.join(', ') ||
+      primary?.reason ||
+      visual.confidenceLabel ||
+      '',
+    candidates,
+    confidence: visual.confidence,
+    confidenceLabel: visual.confidenceLabel,
+    summary: visual.summary || '',
+    honestNote: visual.honestNote || '',
+    isExif: false,
+  };
 }
 
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [activeTab, setActiveTab] = useState<TabKey>('analyze');
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
-
-  const [countryHint, setCountryHint] = useState('');
-  const [cityHint, setCityHint] = useState('');
-  const [extraHint, setExtraHint] = useState('');
-  const [analysisMode, setAnalysisMode] = useState<AnalysisMode>('auto');
-
-  const [quickPlaceQuery, setQuickPlaceQuery] = useState('');
-  const [isSearchingWord, setIsSearchingWord] = useState(false);
-
   const [isBusy, setIsBusy] = useState(false);
-  const [statusText, setStatusText] = useState<string | null>(null);
+  const [scanStep, setScanStep] = useState(0);
   const [errorText, setErrorText] = useState<string | null>(null);
-
-  const [activeRecord, setActiveRecord] = useState<AnalysisRecord | null>(null);
-  const [extraSearchTargets, setExtraSearchTargets] = useState<MapTarget[]>([]);
-  const [activeTargetIndex, setActiveTargetIndex] = useState(0);
-  const [history, setHistory] = useState<AnalysisRecord[]>(() => loadHistory());
+  const [outcome, setOutcome] = useState<LocateOutcome | null>(null);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [lastFile, setLastFile] = useState<File | null>(null);
 
   useEffect(() => {
-    saveHistory(history);
-  }, [history]);
+    if (!isBusy) {
+      setScanStep(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setScanStep((step) => (step + 1) % SCAN_STEPS.length);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [isBusy]);
 
   useEffect(() => {
     return () => {
@@ -188,87 +212,79 @@ export default function App() {
   }, [previewUrl]);
 
   const mapTargets = useMemo<MapTarget[]>(() => {
-    if (extraSearchTargets.length > 0 && !activeRecord) {
-      return extraSearchTargets;
+    if (!outcome) return [];
+    return outcome.candidates.map((c, idx) => ({
+      label: c.label,
+      subtitle: [c.city, c.country].filter(Boolean).join(', ') || c.reason,
+      latitude: c.latitude,
+      longitude: c.longitude,
+      radiusMeters: c.radiusMeters,
+      isPrimary: idx === 0,
+      isExif: outcome.isExif,
+    }));
+  }, [outcome]);
+
+  const safeIndex =
+    mapTargets.length > 0 ? Math.min(Math.max(0, selectedIndex), mapTargets.length - 1) : 0;
+  const activeCandidate = outcome ? outcome.candidates[safeIndex] : null;
+
+  const runAnalysis = async (file: File) => {
+    setIsBusy(true);
+    setErrorText(null);
+    setOutcome(null);
+    setSelectedIndex(0);
+
+    try {
+      const exif = await extractExifMetadata(file);
+      if (exif.hasGps && exif.latitude !== null && exif.longitude !== null) {
+        const address = await fetchReverseAddress(exif.latitude, exif.longitude);
+        setOutcome(buildExifOutcome(address, exif.latitude, exif.longitude));
+        return;
+      }
+
+      const encoded = await prepareImageForAnalysis(file);
+      const response = await fetch('/api/locate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: encoded.base64,
+          mimeType: encoded.mimeType,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(
+          typeof data?.error === 'string' ? data.error : 'Yer tapılmadı. Yenidən cəhd edin.',
+        );
+      }
+      setOutcome(buildVisualOutcome(data as VisualAnalysisResult));
+    } catch (err) {
+      setErrorText(
+        err instanceof Error ? err.message : 'Şəkil analiz olunarkən xəta baş verdi.',
+      );
+    } finally {
+      setIsBusy(false);
     }
-
-    const list: MapTarget[] = [];
-    if (activeRecord) {
-      if (activeRecord.latitude !== null && activeRecord.longitude !== null) {
-        list.push({
-          label: activeRecord.title,
-          subtitle: activeRecord.subtitle || activeRecord.confidenceLabel,
-          latitude: activeRecord.latitude,
-          longitude: activeRecord.longitude,
-          radiusMeters: activeRecord.radiusMeters,
-          isPrimary: true,
-          isExif: activeRecord.method === 'exif',
-        });
-      }
-      if (activeRecord.visual?.alternatives) {
-        activeRecord.visual.alternatives.forEach((alt) => {
-          list.push({
-            label: alt.label,
-            subtitle: alt.reason || [alt.city, alt.country].filter(Boolean).join(', '),
-            latitude: alt.latitude,
-            longitude: alt.longitude,
-            radiusMeters: alt.radiusMeters,
-            isPrimary: false,
-            isExif: false,
-          });
-        });
-      }
-      if (activeRecord.verifiedPlaces) {
-        activeRecord.verifiedPlaces.forEach((place) => {
-          list.push({
-            label: place.name,
-            subtitle: place.displayName || [place.city, place.country].filter(Boolean).join(', '),
-            latitude: place.latitude,
-            longitude: place.longitude,
-            radiusMeters: place.radiusMeters,
-            isPrimary: false,
-            isExif: false,
-          });
-        });
-      }
-    }
-
-    return dedupeTargets([...extraSearchTargets, ...list]).slice(0, 7);
-  }, [activeRecord, extraSearchTargets]);
-
-  const handleOpenPicker = () => {
-    setActiveTab('analyze');
-    fileInputRef.current?.click();
   };
 
   const applySelectedFile = (file: File) => {
     const typeOk =
       ACCEPTED_TYPES.has((file.type || '').toLowerCase()) ||
       /\.(jpe?g|png|webp|gif|heic|heif)$/i.test(file.name || '');
-
     if (!typeOk) {
-      setErrorText('Lütfen geçerli bir fotoğraf dosyası seçin (JPEG, PNG, WebP, GIF, HEIC).');
+      setErrorText('Zəhmət olmasa şəkil seçin (JPEG, PNG, WebP, GIF, HEIC).');
       return;
     }
-
     if (file.size > 25 * 1024 * 1024) {
-      setErrorText('Dosya boyutu 25 MB sınırını aşıyor. Daha küçük bir görsel seçin.');
+      setErrorText('Fayl 25 MB limitini keçir. Daha kiçik şəkil seçin.');
       return;
     }
-
     if (previewUrl && previewUrl.startsWith('blob:')) {
       URL.revokeObjectURL(previewUrl);
     }
-
-    const nextBlobUrl = URL.createObjectURL(file);
-    setSelectedFile(file);
-    setPreviewUrl(nextBlobUrl);
-    setActiveRecord(null);
-    setExtraSearchTargets([]);
-    setActiveTargetIndex(0);
-    setErrorText(null);
-    setStatusText(null);
-    setActiveTab('analyze');
+    setPreviewUrl(URL.createObjectURL(file));
+    setLastFile(file);
+    void runAnalysis(file);
   };
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -294,347 +310,29 @@ export default function App() {
     if (file) applySelectedFile(file);
   };
 
-  const handleClearPhoto = () => {
+  const handleReset = () => {
     if (previewUrl && previewUrl.startsWith('blob:')) {
       URL.revokeObjectURL(previewUrl);
     }
-    setSelectedFile(null);
     setPreviewUrl(null);
-    setActiveRecord(null);
-    setExtraSearchTargets([]);
-    setActiveTargetIndex(0);
+    setLastFile(null);
+    setOutcome(null);
     setErrorText(null);
-    setStatusText(null);
+    setSelectedIndex(0);
   };
 
-  const pushToHistory = (record: AnalysisRecord) => {
-    setHistory((prev) =>
-      [record, ...prev.filter((item) => item.id !== record.id)].slice(0, MAX_HISTORY_ITEMS),
-    );
-  };
+  const openPicker = () => fileInputRef.current?.click();
 
-  const runLocalOcrPipeline = async (
-    file: File,
-    exif: ExifMetadata,
-  ): Promise<AnalysisRecord> => {
-    const [ocr, encoded] = await Promise.all([
-      runBrowserOcr(file, (msg) => setStatusText(msg)),
-      prepareImageForAnalysis(file).catch(() => null),
-    ]);
-
-    const searchPool = Array.from(
-      new Set([
-        ...ocr.phrases.slice(0, 5),
-        ...ocr.words.filter((w) => w.length >= 5).slice(0, 4),
-        ...(extraHint.trim() ? [extraHint.trim()] : []),
-      ]),
-    );
-
-    const allHits: PlaceCandidate[] = [];
-    if (searchPool.length > 0) {
-      setStatusText(`"${searchPool[0]}" ve diğer kelimeler haritada aranıyor…`);
-      const results = await Promise.allSettled(
-        searchPool.slice(0, 4).map((q) => searchPlacesSmart(q, cityHint, countryHint)),
-      );
-      for (const r of results) {
-        if (r.status === 'fulfilled') allHits.push(...r.value);
-      }
-    }
-
-    const dedupedHits: PlaceCandidate[] = [];
-    const seenKeys = new Set<string>();
-    for (const h of allHits) {
-      const k = `${h.name.toLowerCase()}|${h.latitude.toFixed(3)}|${h.longitude.toFixed(3)}`;
-      if (!seenKeys.has(k)) {
-        seenKeys.add(k);
-        dedupedHits.push(h);
-      }
-    }
-
-    const topHit = dedupedHits[0] ?? null;
-    const allTexts = Array.from(new Set([...ocr.phrases, ...ocr.words])).slice(0, 20);
-
-    return {
-      id: createId(),
-      createdAt: new Date().toISOString(),
-      fileName: file.name || 'foto.jpg',
-      thumbnailDataUrl: encoded?.thumbnailDataUrl || '',
-      method: 'ocr_map',
-      countryHint,
-      cityHint,
-      extraHint,
-      title: topHit ? topHit.name : allTexts.length > 0 ? 'Yazılar okundu, eşleşme yok' : 'Okunabilir yazı bulunamadı',
-      subtitle: topHit
-        ? topHit.displayName
-        : allTexts.length > 0
-          ? 'Aşağıdaki kelimelerden birine tıklayıp veya düzelterek arayabilirsiniz'
-          : "API'siz OCR bu fotoğrafta net harf seçemedi",
-      latitude: topHit ? topHit.latitude : null,
-      longitude: topHit ? topHit.longitude : null,
-      radiusMeters: topHit ? topHit.radiusMeters : 0,
-      confidence: topHit ? 'medium' : 'low',
-      confidenceLabel: topHit ? "API'siz OCR + Harita eşleşti" : 'Doğrulanamadı',
-      exif,
-      address: null,
-      visual: null,
-      ocrTexts: allTexts,
-      verifiedPlaces: dedupedHits.slice(0, 5),
-    };
-  };
-
-  const runVisualLocate = async (
-    file: File,
-    exif: ExifMetadata,
-    extraOcrTexts: string[] = [],
-  ): Promise<AnalysisRecord> => {
-    setStatusText('Görsel yüksek çözünürlükte hazırlanıyor…');
-    const encoded = await prepareImageForAnalysis(file);
-
-    setStatusText(
-      cityHint || countryHint
-        ? `Arka plan yazıları ve görsel ipuçları (${[cityHint, countryHint].filter(Boolean).join(', ')}) taranıyor…`
-        : 'Arka plan yazıları ve görsel ipuçları analiz ediliyor…',
-    );
-
-    const response = await fetch('/api/locate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        imageBase64: encoded.base64,
-        mimeType: encoded.mimeType,
-        countryHint,
-        cityHint,
-        extraHint,
-        ocrTexts: extraOcrTexts,
-      }),
-    });
-
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(
-        typeof data?.error === 'string'
-          ? data.error
-          : 'Görsel konum analizi tamamlanamadı.',
-      );
-    }
-
-    const visual = data as VisualAnalysisResult;
-    const { title, subtitle } = buildVisualTitle(visual);
-
-    return {
-      id: createId(),
-      createdAt: new Date().toISOString(),
-      fileName: file.name || 'foto.jpg',
-      thumbnailDataUrl: encoded.thumbnailDataUrl,
-      method: 'visual',
-      countryHint,
-      cityHint,
-      extraHint,
-      title,
-      subtitle,
-      latitude: visual.latitude,
-      longitude: visual.longitude,
-      radiusMeters: visual.radiusMeters,
-      confidence: visual.confidence,
-      confidenceLabel: visual.confidenceLabel,
-      exif,
-      address: null,
-      visual,
-      ocrTexts: visual.detectedTexts ?? [],
-      verifiedPlaces: visual.verifiedPlaces ?? [],
-    };
-  };
-
-  const handleAnalyze = async (overrideMode?: AnalysisMode) => {
-    if (!selectedFile) {
-      setErrorText('Lütfen önce bir fotoğraf seçin.');
-      return;
-    }
-
-    const mode = overrideMode ?? analysisMode;
-    setIsBusy(true);
-    setErrorText(null);
-    setExtraSearchTargets([]);
-    setActiveTargetIndex(0);
-
-    try {
-      setStatusText('GPS / EXIF verisi okunuyor…');
-      const exif = await extractExifMetadata(selectedFile);
-
-      // Always prioritize real embedded GPS data first (works for gallery & file sends!)
-      if (
-        !overrideMode &&
-        exif.hasGps &&
-        exif.latitude !== null &&
-        exif.longitude !== null
-      ) {
-        setStatusText('GPS koordinatı bulundu, adres çözümleniyor…');
-        const [address, encoded] = await Promise.all([
-          fetchReverseAddress(exif.latitude, exif.longitude),
-          prepareImageForAnalysis(selectedFile).catch(() => null),
-        ]);
-        const { title, subtitle } = buildExifTitle(address);
-
-        const record: AnalysisRecord = {
-          id: createId(),
-          createdAt: new Date().toISOString(),
-          fileName: selectedFile.name || 'foto.jpg',
-          thumbnailDataUrl: encoded?.thumbnailDataUrl || '',
-          method: 'exif',
-          countryHint,
-          cityHint,
-          extraHint,
-          title,
-          subtitle,
-          latitude: exif.latitude,
-          longitude: exif.longitude,
-          radiusMeters: 35,
-          confidence: 'high',
-          confidenceLabel: 'Kesin GPS kaydı',
-          exif,
-          address,
-          visual: null,
-          ocrTexts: [],
-          verifiedPlaces: [],
-        };
-
-        setActiveRecord(record);
-        pushToHistory(record);
-        setStatusText(null);
-        return;
-      }
-
-      if (mode === 'exif_only') {
-        const encoded = await prepareImageForAnalysis(selectedFile).catch(() => null);
-        const record: AnalysisRecord = {
-          id: createId(),
-          createdAt: new Date().toISOString(),
-          fileName: selectedFile.name || 'foto.jpg',
-          thumbnailDataUrl: encoded?.thumbnailDataUrl || '',
-          method: 'exif',
-          countryHint,
-          cityHint,
-          extraHint,
-          title: 'GPS verisi bulunamadı',
-          subtitle: 'Yalnızca GPS tarama modu açık',
-          latitude: null,
-          longitude: null,
-          radiusMeters: 0,
-          confidence: 'low',
-          confidenceLabel: 'Veri yok',
-          exif,
-          address: null,
-          visual: null,
-          ocrTexts: [],
-          verifiedPlaces: [],
-        };
-        setActiveRecord(record);
-        pushToHistory(record);
-        setStatusText(null);
-        return;
-      }
-
-      if (mode === 'local_ocr') {
-        const record = await runLocalOcrPipeline(selectedFile, exif);
-        setActiveRecord(record);
-        pushToHistory(record);
-        setStatusText(null);
-        return;
-      }
-
-      // Full auto Sherlock mode: high-res visual + full background OCR + Photon/OSM verification
-      const record = await runVisualLocate(selectedFile, exif, activeRecord?.ocrTexts ?? []);
-      setActiveRecord(record);
-      pushToHistory(record);
-      setStatusText(null);
-    } catch (err) {
-      setStatusText(null);
-      setErrorText(
-        err instanceof Error
-          ? err.message
-          : 'Fotoğraf analiz edilirken beklenmeyen bir hata oluştu.',
-      );
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const handleSearchWord = async (query: string) => {
-    const cleaned = query.trim();
-    if (cleaned.length < 2) return;
-
-    setIsSearchingWord(true);
-    setErrorText(null);
-    try {
-      const places = await searchPlacesSmart(cleaned, cityHint, countryHint);
-      if (places.length === 0) {
-        setErrorText(`"${cleaned}" için haritada eşleşen yer bulunamadı. Şehir veya ülke eklemeyi deneyin.`);
-        return;
-      }
-
-      const nextTargets: MapTarget[] = places.map((place, idx) => ({
-        label: place.name,
-        subtitle: place.displayName || [place.city, place.country].filter(Boolean).join(', '),
-        latitude: place.latitude,
-        longitude: place.longitude,
-        radiusMeters: place.radiusMeters,
-        isPrimary: idx === 0,
-        isExif: false,
-      }));
-
-      setExtraSearchTargets(nextTargets);
-      setActiveTargetIndex(0);
-    } catch {
-      setErrorText('Harita araması şu anda yapılamadı.');
-    } finally {
-      setIsSearchingWord(false);
-    }
-  };
-
-  const handleQuickPlaceSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (quickPlaceQuery.trim().length >= 2) {
-      handleSearchWord(quickPlaceQuery);
-    }
-  };
-
-  const handleOpenHistoryRecord = (record: AnalysisRecord) => {
-    if (previewUrl && previewUrl.startsWith('blob:')) {
-      URL.revokeObjectURL(previewUrl);
-    }
-    setSelectedFile(null);
-    setPreviewUrl(record.thumbnailDataUrl || null);
-    setCountryHint(record.countryHint || '');
-    setCityHint(record.cityHint || '');
-    setExtraHint(record.extraHint || '');
-    setActiveRecord(record);
-    setExtraSearchTargets([]);
-    setActiveTargetIndex(0);
-    setErrorText(null);
-    setStatusText(null);
-    setActiveTab('analyze');
-  };
-
-  const handleDeleteHistoryRecord = (id: string) => {
-    setHistory((prev) => prev.filter((item) => item.id !== id));
-    if (activeRecord?.id === id) {
-      setActiveRecord(null);
-    }
-  };
-
-  const applyPreset = (country: string, city: string) => {
-    setCountryHint(country);
-    setCityHint(city);
-  };
-
-  const modeLabel: Record<AnalysisMode, string> = {
-    auto: 'Otomatik',
-    local_ocr: "API'siz OCR",
-    exif_only: 'Sadece GPS',
-  };
+  const isSure = Boolean(outcome && outcome.confidence === 'high');
+  const showCandidateList = Boolean(outcome && !isSure && outcome.candidates.length > 1);
 
   return (
-    <div className="min-h-screen lg:h-screen flex flex-col bg-slate-50 text-slate-900">
+    <div
+      className="min-h-screen bg-[#f4f6fb] text-slate-900"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <input
         ref={fileInputRef}
         type="file"
@@ -643,336 +341,238 @@ export default function App() {
         onChange={handleFileInputChange}
       />
 
-      {/* Top Navigation Bar — strict 3-zone contract */}
-      <header className="h-14 shrink-0 flex items-center justify-between gap-8 px-4 sm:px-6 bg-white border-b border-slate-200 z-20">
-        <button
-          type="button"
-          onClick={() => setActiveTab('analyze')}
-          className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          Konum İzci
-        </button>
+      {/* Header */}
+      <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/80 backdrop-blur-md">
+        <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between gap-4">
+          <button type="button" onClick={handleReset} className="flex items-center gap-2.5 cursor-pointer">
+            <span className="relative flex items-center justify-center w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-lg shadow-indigo-500/30">
+              <MapPin className="w-5 h-5" aria-hidden="true" />
+            </span>
+            <span className="text-left leading-tight">
+              <span className="block text-base font-extrabold tracking-tight">Yer Tap</span>
+              <span className="block text-[11px] text-slate-500">Şəkli at, yerini tap</span>
+            </span>
+          </button>
 
-        <nav className="flex items-center gap-6 text-sm font-medium h-full">
-          <button
-            type="button"
-            onClick={() => setActiveTab('analyze')}
-            className={`relative h-full inline-flex items-center whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-              activeTab === 'analyze'
-                ? 'text-slate-900'
-                : 'text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            Analiz
-            {activeTab === 'analyze' && (
-              <span className="absolute bottom-0 inset-x-0 h-0.5 bg-blue-600" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('history')}
-            className={`relative h-full inline-flex items-center whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-              activeTab === 'history'
-                ? 'text-slate-900'
-                : 'text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            Geçmiş
-            {activeTab === 'history' && (
-              <span className="absolute bottom-0 inset-x-0 h-0.5 bg-blue-600" />
-            )}
-          </button>
-        </nav>
-
-        <div className="flex items-center shrink-0">
-          <button
-            type="button"
-            onClick={handleOpenPicker}
-            className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Fotoğraf Yükle
-          </button>
+          {previewUrl && (
+            <button
+              type="button"
+              onClick={openPicker}
+              className="inline-flex items-center gap-2 px-4 h-9 text-sm font-semibold text-white rounded-xl bg-slate-900 hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <ImagePlus className="w-4 h-4" aria-hidden="true" />
+              Başqa şəkil
+            </button>
+          )}
         </div>
       </header>
 
-      {/* Main Split Workbench */}
-      <main className="flex-1 flex flex-col lg:flex-row min-h-0">
-        {/* Left Control & Analysis Column */}
-        <aside className="w-full lg:w-[424px] xl:w-[448px] shrink-0 bg-white lg:border-r border-b lg:border-b-0 border-slate-200 lg:overflow-y-auto px-4 sm:px-6 py-5">
-          {activeTab === 'history' ? (
-            <HistoryView
-              items={history}
-              activeId={activeRecord?.id ?? null}
-              onOpenRecord={handleOpenHistoryRecord}
-              onDeleteRecord={handleDeleteHistoryRecord}
-              onClearAll={() => setHistory([])}
-            />
-          ) : (
-            <div className="space-y-5">
-              {/* Upload / Preview Zone */}
-              <div
-                onDragOver={handleDragOver}
-                onDragLeave={handleDragLeave}
-                onDrop={handleDrop}
-                className={`relative rounded-xl border transition-colors ${
-                  isDragging
-                    ? 'border-blue-500 bg-blue-50/70'
-                    : previewUrl
-                      ? 'border-slate-200 bg-slate-50 overflow-hidden'
-                      : 'border-dashed border-slate-300 bg-slate-50/60 hover:border-slate-400'
-                }`}
-              >
-                {previewUrl ? (
-                  <div className="relative">
-                    <div className="aspect-[16/10] w-full bg-slate-100 overflow-hidden">
-                      <img
-                        src={previewUrl}
-                        alt={selectedFile?.name || activeRecord?.fileName || 'Yüklenen fotoğraf'}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-contain"
-                      />
-                    </div>
-                    <div className="flex items-center justify-between gap-2 px-3 py-2 bg-white border-t border-slate-200">
-                      <div className="min-w-0 text-xs text-slate-600 truncate">
-                        <span className="font-medium text-slate-800">
-                          {selectedFile?.name || activeRecord?.fileName}
-                        </span>
-                        {selectedFile && (
-                          <span className="ml-1.5 font-mono text-slate-500 tabular-nums">
-                            {formatFileSize(selectedFile.size)}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={handleOpenPicker}
-                          className="text-xs font-medium text-blue-700 hover:text-blue-900 whitespace-nowrap cursor-pointer"
-                        >
-                          Değiştir
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleClearPhoto}
-                          className="p-1 text-slate-400 hover:text-slate-700 rounded transition-colors cursor-pointer"
-                          title="Fotoğrafı kaldır"
-                          aria-label="Fotoğrafı kaldır"
-                        >
-                          <X className="w-4 h-4" aria-hidden="true" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleOpenPicker}
-                    className="w-full px-5 py-7 flex flex-col items-center text-center cursor-pointer"
-                  >
-                    <Upload className="w-6 h-6 text-slate-500 mb-2" aria-hidden="true" />
-                    <span className="text-sm font-medium text-slate-900">
-                      Fotoğraf seçin veya buraya bırakın
-                    </span>
-                    <span className="text-xs text-slate-500 mt-1">
-                      JPEG, PNG, WebP veya HEIC galeri fotoğrafı
-                    </span>
-                  </button>
-                )}
-              </div>
-
-              {/* Optional Region Hints */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-600">
-                    Bölge ipucu (isteğe bağlı)
-                  </span>
-                  <div className="flex items-center gap-2.5 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => applyPreset('Azerbaycan', 'Bakü')}
-                      className="text-slate-500 hover:text-blue-700 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      Bakü
-                    </button>
-                    <span className="text-slate-300" aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      onClick={() => applyPreset('Türkiye', 'İstanbul')}
-                      className="text-slate-500 hover:text-blue-700 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      İstanbul
-                    </button>
-                    {(countryHint || cityHint || extraHint) && (
-                      <>
-                        <span className="text-slate-300" aria-hidden="true">·</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCountryHint('');
-                            setCityHint('');
-                            setExtraHint('');
-                          }}
-                          className="text-slate-500 hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap"
-                        >
-                          Temizle
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="block space-y-1">
-                    <span className="text-xs text-slate-600">Ülke</span>
-                    <input
-                      type="text"
-                      value={countryHint}
-                      onChange={(e) => setCountryHint(e.target.value)}
-                      placeholder="Örn. Azerbaycan"
-                      maxLength={120}
-                      className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:border-blue-500"
-                    />
-                  </label>
-                  <label className="block space-y-1">
-                    <span className="text-xs text-slate-600">Şehir / Bölge</span>
-                    <input
-                      type="text"
-                      value={cityHint}
-                      onChange={(e) => setCityHint(e.target.value)}
-                      placeholder="Örn. Bakü"
-                      maxLength={120}
-                      className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:border-blue-500"
-                    />
-                  </label>
-                </div>
-
-                <label className="block space-y-1">
-                  <span className="text-xs text-slate-600">Arka planda gördüğünüz yazı / not</span>
-                  <input
-                    type="text"
-                    value={extraHint}
-                    onChange={(e) => setExtraHint(e.target.value)}
-                    placeholder="Örn. Bayrak Meydanı, Deniz Mall, bulvar..."
-                    maxLength={300}
-                    className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:border-blue-500"
-                  />
-                </label>
-
-                {/* 3-way Analysis Mode Segmented Control */}
-                <div className="space-y-1.5">
-                  <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
-                    {(['auto', 'local_ocr', 'exif_only'] as AnalysisMode[]).map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => setAnalysisMode(mode)}
-                        className={`py-1.5 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                          analysisMode === mode
-                            ? 'bg-white text-slate-900 shadow-sm'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {modeLabel[mode]}
-                      </button>
-                    ))}
-                  </div>
-                  <p className="text-[11px] text-slate-500 leading-snug">
-                    {analysisMode === 'auto' &&
-                      'Önce GPS okur; yoksa tüm arka plan yazılarını ve görsel ipuçlarını tarayıp ücretsiz haritada doğrular.'}
-                    {analysisMode === 'local_ocr' &&
-                      "API anahtarı gerekmez: tarayıcıda Tesseract.js ile yazıları okur ve ücretsiz OpenStreetMap'te arar."}
-                    {analysisMode === 'exif_only' &&
-                      'Yalnızca fotoğrafın içindeki gömülü GPS/EXIF verisini okur.'}
-                  </p>
-                </div>
-              </div>
-
-              {/* Primary CTA */}
-              <div className="space-y-2">
-                <button
-                  type="button"
-                  onClick={() => handleAnalyze()}
-                  disabled={!selectedFile || isBusy}
-                  className="w-full h-11 inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 rounded-lg transition-colors cursor-pointer disabled:cursor-not-allowed"
-                >
-                  {isBusy ? (
-                    <>
-                      <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin shrink-0" />
-                      <span className="truncate">{statusText || 'Konum aranıyor…'}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Search className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span>Konumu Bul</span>
-                    </>
-                  )}
-                </button>
-
-                {errorText && (
-                  <div className="flex items-start gap-2 rounded-lg bg-rose-50 border border-rose-200 px-3 py-2.5 text-xs text-rose-800">
-                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
-                    <span className="leading-relaxed">{errorText}</span>
-                  </div>
-                )}
-              </div>
-
-              {/* Result or Quick Direct Free Place Search */}
-              {activeRecord ? (
-                <ResultPanel
-                  record={activeRecord}
-                  mapTargets={mapTargets}
-                  activeTargetIndex={activeTargetIndex}
-                  onSelectTarget={setActiveTargetIndex}
-                  onRetryVisual={() => handleAnalyze('auto')}
-                  onRunLocalOcr={() => handleAnalyze('local_ocr')}
-                  onSearchWord={handleSearchWord}
-                  isBusy={isBusy}
-                  isSearchingWord={isSearchingWord}
-                />
-              ) : (
-                <div className="pt-4 border-t border-slate-200 space-y-3">
-                  <form onSubmit={handleQuickPlaceSubmit} className="space-y-1.5">
-                    <span className="text-xs font-medium text-slate-700">
-                      Fotoğraftaki tabelayı doğrudan haritada dene (API&apos;siz)
-                    </span>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={quickPlaceQuery}
-                        onChange={(e) => setQuickPlaceQuery(e.target.value)}
-                        placeholder="Örn. Bayrak Meydanı, Deniz Meydanı…"
-                        maxLength={140}
-                        className="flex-1 min-w-0 h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:border-blue-500"
-                      />
-                      <button
-                        type="submit"
-                        disabled={quickPlaceQuery.trim().length < 2 || isSearchingWord}
-                        className="px-3 h-9 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
-                      >
-                        {isSearchingWord ? 'Aranıyor…' : 'Ara'}
-                      </button>
-                    </div>
-                  </form>
-
-                  <p className="text-xs text-slate-500 leading-relaxed">
-                    <strong>Otomatik</strong> mod arka plandaki tüm kelimeleri okuyup <strong>OpenStreetMap / Photon</strong> ile koordinat doğrular. <strong>API&apos;siz OCR</strong> modu ise tamamen tarayıcında (GitHub Pages&apos;e birebir uygun) çalışır.
-                  </p>
-                </div>
-              )}
+      <main className="max-w-5xl mx-auto px-4 pt-6 pb-14 space-y-5">
+        {!previewUrl ? (
+          /* Upload hero */
+          <section className="pt-6 sm:pt-14">
+            <div className="text-center space-y-3 mb-8">
+              <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-[1.05]">
+                Şəkli at,
+                <span className="bg-gradient-to-r from-indigo-600 to-violet-600 bg-clip-text text-transparent">
+                  {' '}
+                  yerini tap
+                </span>
+              </h1>
+              <p className="text-sm sm:text-base text-slate-600 max-w-md mx-auto">
+                Şəkil seçin və ya buraya atın. Bina, siluet və yazıları araşdırıb dəqiq yeri xəritədə göstərəcəyik.
+              </p>
             </div>
-          )}
-        </aside>
 
-        {/* Right Interactive Map Stage */}
-        <section className="flex-1 w-full h-[460px] sm:h-[520px] lg:h-full relative shrink-0 lg:shrink" aria-label="Konum haritası">
-          <LocationMap
-            targets={mapTargets}
-            activeIndex={activeTargetIndex}
-            onSelectTarget={setActiveTargetIndex}
-            hasActivePhoto={Boolean(previewUrl)}
-            isLoading={isBusy || isSearchingWord}
-          />
-        </section>
+            <button
+              type="button"
+              onClick={openPicker}
+              className={`group w-full rounded-3xl border-2 border-dashed bg-white px-6 py-14 sm:py-20 flex flex-col items-center text-center transition-all cursor-pointer ${
+                isDragging
+                  ? 'border-indigo-500 bg-indigo-50 scale-[1.01]'
+                  : 'border-slate-300 hover:border-indigo-400 hover:bg-indigo-50/40 hover:shadow-xl hover:shadow-indigo-500/5'
+              }`}
+            >
+              <span className="relative flex items-center justify-center w-20 h-20 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-xl shadow-indigo-500/30 mb-5 group-hover:scale-105 transition-transform">
+                <span className="absolute inset-0 rounded-2xl ring-2 ring-indigo-400/50 radar-ping" />
+                <Upload className="w-8 h-8" aria-hidden="true" />
+              </span>
+              <span className="text-lg font-bold text-slate-900">Şəkil seçin və ya buraya atın</span>
+              <span className="text-sm text-slate-500 mt-1.5">JPEG, PNG, WebP, GIF və ya HEIC</span>
+            </button>
+          </section>
+        ) : (
+          <>
+            {/* Result card with photo, located word, or candidate list */}
+            <section className="rounded-3xl bg-white border border-slate-200 shadow-xl shadow-slate-900/5 overflow-hidden">
+              <div className="flex flex-col sm:flex-row">
+                {/* Photo with scan animation */}
+                <div className="relative sm:w-64 md:w-72 shrink-0 bg-slate-900 aspect-[4/3] sm:aspect-auto sm:min-h-[260px]">
+                  <img
+                    src={previewUrl}
+                    alt="Yüklənən şəkil"
+                    referrerPolicy="no-referrer"
+                    className="absolute inset-0 w-full h-full object-cover"
+                  />
+                  {isBusy && (
+                    <div className="absolute inset-0 bg-slate-950/30 overflow-hidden">
+                      <div className="scan-line" />
+                      <div className="absolute inset-0 flex items-center justify-center">
+                        <span className="w-14 h-14 rounded-full border-2 border-white/40 border-t-white animate-spin" />
+                      </div>
+                    </div>
+                  )}
+                  <div className="absolute top-3 right-3 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={openPicker}
+                      className="px-2.5 py-1.5 text-xs font-semibold text-white bg-slate-900/70 backdrop-blur rounded-lg hover:bg-slate-900 transition-colors cursor-pointer"
+                    >
+                      Dəyiş
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleReset}
+                      className="p-1.5 text-white bg-slate-900/70 backdrop-blur rounded-lg hover:bg-rose-600 transition-colors cursor-pointer"
+                      title="Şəkli sil"
+                      aria-label="Şəkli sil"
+                    >
+                      <X className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Right: status / result */}
+                <div className="flex-1 min-w-0 p-5 sm:p-7 flex flex-col justify-center">
+                  {isBusy ? (
+                    <div className="space-y-4">
+                      <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-600">
+                        <span className="w-2 h-2 rounded-full bg-indigo-500 pulse-dot" />
+                        Axtarılır
+                      </div>
+                      <p className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
+                        {SCAN_STEPS[scanStep]}
+                      </p>
+                      <div className="h-1.5 w-full max-w-xs rounded-full bg-slate-100 overflow-hidden">
+                        <div className="h-full w-full shimmer-bar rounded-full" />
+                      </div>
+                    </div>
+                  ) : errorText ? (
+                    <div className="space-y-4">
+                      <div className="inline-flex items-center gap-2 text-red-600">
+                        <AlertCircle className="w-5 h-5" aria-hidden="true" />
+                        <span className="font-semibold">Alınmadı</span>
+                      </div>
+                      <p className="text-sm text-slate-700 leading-relaxed">{errorText}</p>
+                      {lastFile && (
+                        <button
+                          type="button"
+                          onClick={() => runAnalysis(lastFile)}
+                          className="inline-flex items-center gap-2 px-4 h-10 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                          Yenidən cəhd et
+                        </button>
+                      )}
+                    </div>
+                  ) : outcome && showCandidateList ? (
+                    <div className="space-y-3">
+                      <div className="text-xs font-semibold uppercase tracking-wider text-amber-600">
+                        Dəqiq deyil — bənzər yerlər
+                      </div>
+                      <div className="grid grid-cols-1 gap-2">
+                        {outcome.candidates.map((c, idx) => {
+                          const active = idx === safeIndex;
+                          return (
+                            <button
+                              key={`${c.label}-${idx}`}
+                              type="button"
+                              onClick={() => setSelectedIndex(idx)}
+                              className={`flex items-center justify-between gap-3 w-full text-left px-3.5 py-2.5 rounded-xl border transition-all cursor-pointer ${
+                                active
+                                  ? 'border-indigo-500 bg-indigo-50 shadow-sm'
+                                  : 'border-slate-200 bg-white hover:border-indigo-300 hover:bg-slate-50'
+                              }`}
+                            >
+                              <span className="min-w-0">
+                                <span className="block text-base sm:text-lg font-bold text-slate-900 truncate">
+                                  {c.label}
+                                </span>
+                                {(c.city || c.country) && (
+                                  <span className="block text-xs text-slate-500 truncate">
+                                    {[c.city, c.country].filter(Boolean).join(', ')}
+                                  </span>
+                                )}
+                              </span>
+                              <span
+                                className={`text-xs font-mono shrink-0 ${
+                                  active ? 'text-indigo-600' : 'text-slate-400'
+                                }`}
+                              >
+                                #{idx + 1}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : outcome ? (
+                    <div className="space-y-2.5">
+                      <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-600">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                        {outcome.confidenceLabel || 'Tapıldı'}
+                      </div>
+                      <h1 className="text-3xl sm:text-4xl md:text-5xl font-extrabold tracking-tight leading-[1.05] break-words">
+                        {outcome.title}
+                      </h1>
+                      {outcome.subtitle && (
+                        <p className="text-sm sm:text-base text-slate-600">{outcome.subtitle}</p>
+                      )}
+                      {outcome.summary && (
+                        <p className="text-xs sm:text-sm text-slate-500 leading-relaxed pt-1 max-w-xl">
+                          {outcome.summary}
+                        </p>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </section>
+
+            {/* Active candidate details + confidence */}
+            {!isBusy && outcome && activeCandidate && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-slate-500">
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
+                  <MapPin className="w-3.5 h-3.5 text-indigo-600" aria-hidden="true" />
+                  {activeCandidate.label}
+                  {activeCandidate.city ? ` · ${activeCandidate.city}` : ''}
+                </span>
+                <span className="font-mono tabular-nums">
+                  {formatCoords(activeCandidate.latitude, activeCandidate.longitude)} ·{' '}
+                  {formatRadius(activeCandidate.radiusMeters)}
+                </span>
+              </div>
+            )}
+
+            {!isBusy && outcome?.honestNote && (
+              <p className="px-1 text-xs text-slate-500 leading-relaxed">{outcome.honestNote}</p>
+            )}
+
+            {/* Map opens below */}
+            <section
+              className="rounded-3xl overflow-hidden border border-slate-200 shadow-xl shadow-slate-900/5 bg-white"
+              aria-label="Xəritə"
+            >
+              <LocationMap
+                targets={mapTargets}
+                activeIndex={safeIndex}
+                onSelectTarget={setSelectedIndex}
+                hasActivePhoto={Boolean(previewUrl)}
+                isLoading={isBusy}
+              />
+            </section>
+          </>
+        )}
       </main>
     </div>
   );

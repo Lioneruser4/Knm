@@ -33,7 +33,7 @@ interface PlaceCandidate {
   latitude: number;
   longitude: number;
   radiusMeters: number;
-  source: 'photon' | 'nominatim';
+  source: 'photon' | 'nominatim' | 'overpass';
   queryUsed: string;
 }
 
@@ -209,7 +209,7 @@ async function queryNominatim(query: string, limit = 3): Promise<PlaceCandidate[
     url.searchParams.set('format', 'jsonv2');
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('addressdetails', '1');
-    url.searchParams.set('accept-language', 'tr');
+    url.searchParams.set('accept-language', 'az');
     url.searchParams.set('q', query);
 
     const res = await fetch(url.toString(), {
@@ -264,6 +264,77 @@ async function queryNominatim(query: string, limit = 3): Promise<PlaceCandidate[
   }
 }
 
+function escapeOverpassRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/"/g, '');
+}
+
+async function queryOverpass(
+  query: string,
+  around?: { lat: number; lon: number },
+): Promise<PlaceCandidate[]> {
+  const tokens = normalizeForMatch(query)
+    .split(' ')
+    .filter((t) => t.length >= 4 && !/^\d+$/.test(t))
+    .slice(0, 3);
+  if (tokens.length === 0) return [];
+
+  const pattern = tokens.map(escapeOverpassRegex).join('|');
+  const scope = around ? `(around:60000,${around.lat},${around.lon})` : '';
+  const ql = `[out:json][timeout:5];nwr["name"~"${pattern}",i]${scope};out center 6;`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+        'User-Agent': 'YerTap/3.0',
+      },
+      body: `data=${encodeURIComponent(ql)}`,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      elements?: Array<{
+        lat?: number;
+        lon?: number;
+        center?: { lat?: number; lon?: number };
+        tags?: Record<string, string | undefined>;
+      }>;
+    };
+
+    const hits: PlaceCandidate[] = [];
+    for (const el of data.elements ?? []) {
+      const lat = Number(el.lat ?? el.center?.lat);
+      const lon = Number(el.lon ?? el.center?.lon);
+      if (!isValidLatLon(lat, lon)) continue;
+      const tags = el.tags ?? {};
+      const name = cleanText(tags.name, 120);
+      if (!name) continue;
+      const city = cleanText(tags['addr:city'] || tags['addr:district'] || '', 80);
+      const country = cleanText(tags['addr:country'] || '', 80);
+      hits.push({
+        name,
+        displayName: cleanText([name, city, country].filter(Boolean).join(', '), 240),
+        city,
+        country,
+        latitude: lat,
+        longitude: lon,
+        radiusMeters: 80,
+        source: 'overpass',
+        queryUsed: query,
+      });
+    }
+    return hits;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function scorePlaceCandidate(
   candidate: PlaceCandidate,
   cityHint: string,
@@ -301,6 +372,7 @@ async function resolveVerifiedPlaces(
   cityHint: string,
   countryHint: string,
   referencePhrases: string[],
+  around?: { lat: number; lon: number },
 ): Promise<PlaceCandidate[]> {
   const uniqueQueries = Array.from(
     new Set(
@@ -315,6 +387,7 @@ async function resolveVerifiedPlaces(
   const settled = await Promise.allSettled([
     ...uniqueQueries.map((q) => queryPhoton(q, 4)),
     ...uniqueQueries.slice(0, 4).map((q) => queryNominatim(q, 3)),
+    ...(around ? uniqueQueries.slice(0, 3).map((q) => queryOverpass(q, around)) : []),
   ]);
 
   const rawHits: PlaceCandidate[] = [];
@@ -368,24 +441,24 @@ const LOCATE_RESPONSE_SCHEMA = {
       type: 'boolean',
       description: 'Whether a plausible landmark, sign, venue, or geographic area could be identified.',
     },
-    country: { type: 'string', description: 'Country name in Turkish.' },
-    city: { type: 'string', description: 'City or province name in Turkish.' },
-    district: { type: 'string', description: 'District, neighborhood, boulevard, or street name.' },
-    landmark: { type: 'string', description: 'Specific square, building, monument, mall, cafe, or venue name.' },
-    latitude: { type: 'number', description: 'Estimated latitude (-90 to 90), 0 if completely unknown.' },
-    longitude: { type: 'number', description: 'Estimated longitude (-180 to 180), 0 if completely unknown.' },
-    radiusMeters: { type: 'number', description: 'Uncertainty radius in meters.' },
+    country: { type: 'string', description: 'Ölkə adı Azərbaycan dilində.' },
+    city: { type: 'string', description: 'Şəhər və ya rayon adı Azərbaycan dilində.' },
+    district: { type: 'string', description: 'Rayon, məhəllə, bulvar və ya küçə adı.' },
+    landmark: { type: 'string', description: 'Konkret eşsiz meydan, bina, qüllə, abidə, ticarət mərkəzi və ya məkanın adı (qısa).' },
+    latitude: { type: 'number', description: 'Təxmini enlik (-90..90), tamamilə naməlumdursa 0.' },
+    longitude: { type: 'number', description: 'Təxmini uzunluq (-180..180), tamamilə naməlumdursa 0.' },
+    radiusMeters: { type: 'number', description: 'Qeyri-müəyyənlik radiusu metrlə.' },
     confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
-    confidenceLabel: { type: 'string', description: 'Short Turkish confidence label.' },
-    summary: { type: 'string', description: 'Concise Turkish explanation citing exact signs/words seen.' },
+    confidenceLabel: { type: 'string', description: 'Qısa Azərbaycandilli etimad etiketi.' },
+    summary: { type: 'string', description: 'Görünən dəqiq əlamətlərə/yazılara əsaslanan qısa Azərbaycandilli izah.' },
     detectedTexts: {
       type: 'array',
-      description: 'EVERY visible word, phrase, sign, billboard, building name, plaque, or partial text seen anywhere in the photo including the background.',
+      description: 'Şəkildəki BÜTÜN görünən söz, lövhə, reklam, bina adı, plakat və ya qismən mətnlər (fon daxil).',
       items: { type: 'string' },
     },
     searchQueries: {
       type: 'array',
-      description: 'Up to 5 exact map search queries in BOTH native local language (e.g. Azerbaijani, Russian, Turkish) and English to pinpoint this exact spot on OpenStreetMap/Photon.',
+      description: 'Bu dəqiq nöqtəni OpenStreetMap/Photon/Nominatim-də tapmaq üçün 5-ə qədər dəqiq axtarış sorğusu — həm yerli rəsmi dildə (Azərbaycan, rus, türk), həm də ingiliscə.',
       items: { type: 'string' },
     },
     clues: {
@@ -401,10 +474,11 @@ const LOCATE_RESPONSE_SCHEMA = {
     },
     alternatives: {
       type: 'array',
+      description: 'Əmin deyilsənsə, bənzər 3–4 yer: qısa ad, şəhər, ölkə, koordinat, səbəb.',
       items: {
         type: 'object',
         properties: {
-          label: { type: 'string' },
+          label: { type: 'string', description: 'Qısa yer adı.' },
           city: { type: 'string' },
           country: { type: 'string' },
           latitude: { type: 'number' },
@@ -415,8 +489,8 @@ const LOCATE_RESPONSE_SCHEMA = {
         required: ['label', 'city', 'country', 'latitude', 'longitude', 'radiusMeters', 'reason'],
       },
     },
-    searchQuery: { type: 'string', description: 'Single best text query for Google Maps/OpenStreetMap.' },
-    honestNote: { type: 'string', description: 'Short candid Turkish note about ambiguity if any.' },
+    searchQuery: { type: 'string', description: 'Google Maps/OpenStreetMap üçün ən yaxşı tək mətn sorğusu.' },
+    honestNote: { type: 'string', description: 'Qeyri-müəyyənlik varsa qısa səmimi Azərbaycandilli qeyd.' },
   },
   required: [
     'found',
@@ -445,7 +519,7 @@ app.get('/api/search-places', async (req, res) => {
   const country = cleanText(req.query.country, 80);
 
   if (q.length < 2) {
-    res.status(400).json({ error: 'Arama sorgusu en az 2 karakter olmalıdır.' });
+    res.status(400).json({ error: 'Axtarış sorğusu ən azı 2 simvol olmalıdır.' });
     return;
   }
 
@@ -454,7 +528,7 @@ app.get('/api/search-places', async (req, res) => {
     const places = await resolveVerifiedPlaces(variants, city, country, [q]);
     res.json({ places });
   } catch {
-    res.status(502).json({ error: 'Harita araması şu anda yanıt vermedi.' });
+    res.status(502).json({ error: 'Xəritə axtarışı hazırda cavab vermir.' });
   }
 });
 
@@ -462,7 +536,7 @@ app.post('/api/locate', async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
       res.status(500).json({
-        error: 'Sunucu API anahtarı yapılandırılmamış. Ayarlar > Secrets panelinden GEMINI_API_KEY değerini kontrol edin.',
+        error: 'Server API açarı təyin olunmayıb. GEMINI_API_KEY dəyərini yoxlayın.',
       });
       return;
     }
@@ -473,28 +547,28 @@ app.post('/api/locate', async (req, res) => {
 
     if (!ALLOWED_MIME_TYPES.has(mimeType)) {
       res.status(400).json({
-        error: 'Desteklenmeyen dosya türü. Lütfen JPEG, PNG, WebP veya GIF yükleyin.',
+        error: 'Bu fayl növü dəstəklənmir. JPEG, PNG, WebP və ya GIF yükləyin.',
       });
       return;
     }
 
     if (typeof body.imageBase64 !== 'string' || body.imageBase64.trim().length === 0) {
       res.status(400).json({
-        error: 'Fotoğraf verisi boş veya okunamadı.',
+        error: 'Şəkil məlumatı boşdur və ya oxunmadı.',
       });
       return;
     }
 
     const stripped = body.imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
     if (!/^[A-Za-z0-9+/=\r\n]+$/.test(stripped)) {
-      res.status(400).json({ error: 'Geçersiz fotoğraf formatı.' });
+      res.status(400).json({ error: 'Şəkil formatı yanlışdır.' });
       return;
     }
 
     const byteLength = Buffer.from(stripped, 'base64').byteLength;
     if (byteLength === 0 || byteLength > MAX_IMAGE_BYTES) {
       res.status(413).json({
-        error: 'Fotoğraf boyutu çok büyük. Lütfen 10 MB altında bir görsel deneyin.',
+        error: 'Şəkil çox böyükdür. 10 MB-dan kiçik şəkil istifadə edin.',
       });
       return;
     }
@@ -510,34 +584,36 @@ app.post('/api/locate', async (req, res) => {
       : [];
 
     const hintLines: string[] = [];
-    if (countryHint) hintLines.push(`Kullanıcının belirttiği ülke: ${countryHint}`);
-    if (cityHint) hintLines.push(`Kullanıcının belirttiği şehir / bölge: ${cityHint}`);
-    if (extraHint) hintLines.push(`Kullanıcının ek notu: ${extraHint}`);
+    if (countryHint) hintLines.push(`İstifadəçinin qeyd etdiyi ölkə: ${countryHint}`);
+    if (cityHint) hintLines.push(`İstifadəçinin qeyd etdiyi şəhər / rayon: ${cityHint}`);
+    if (extraHint) hintLines.push(`İstifadəçinin əlavə qeydi: ${extraHint}`);
     if (clientOcrTexts.length > 0) {
-      hintLines.push(`Tarayıcı OCR ile okunan ham metin parçaları: ${clientOcrTexts.join(' | ')}`);
+      hintLines.push(`Brauzer OCR ilə oxunan xam mətn parçaları: ${clientOcrTexts.join(' | ')}`);
     }
 
     const userPrompt = [
-      'GÖREV: Bu fotoğrafın çekildiği GERÇEK noktayı hem yazıları hem de YAZI OLMASA BİLE tüm bina, mimari ve manzara detaylarını didik didik inceleyerek bul.',
+      'VƏZİFƏ: Bu şəklin çəkildiyi DƏQİQ yeri həm yazıları, həm də YAZI OLMASA BELƏ bütün memarlıq və mənzərə detallarını diqqətlə araşdıraraq tap.',
       hintLines.length > 0
-        ? `\n${hintLines.join('\n')}\nKullanıcının verdiği ülke/şehir ipucunu temel al; ancak görsel kanıt açıkça başka bir yere işaret ediyorsa dürüstçe belirt.`
-        : '\nKullanıcı ülke/şehir belirtmedi; tüm görsel kanıtları sıfırdan analiz et.',
-      '\nADIM 1 — MİMARİ VE MANZARA İNCELEMESİ (YAZI OLMASA BİLE):',
-      '- Bina cephe malzemesi ve rengi (örn. Bakü aqlay/sarı kireçtaşı, cam kule, Sovyet dönemi panel/stalinka, Osmanlı ahşap/taş, Avrupa tuğla).',
-      '- Pencere, balkon, korkuluk, çatı, kubbe, kemer ve sütun biçimleri.',
-      '- Arka plan ufuk çizgisi: deniz/göl/dağ açısı, karşı kıyı, köprü, dev bayrak direği, kule, dönme dolap, cami minaresi, anıt veya yüksek siluet binalar (örn. Flame Towers, Crystal Hall, Kız Kulesi, Galata, Haliç, Boğaz vb.).',
-      '- Zemin ve sokak altyapısı: kaldırım taşları, bordür, bank, sokak lambası direği, bariyer, trafik levhası ve asfalt çizgileri.',
-      '- Bitki örtüsü, mevsim, güneş/gölge açısı ve deniz/gökyüzü rengi.',
-      '\nADIM 2 — ARKA PLAN YAZI OKUMA (VARSAYSA):',
-      '- Ön plandan en uzak arka plana kadar tabelaları, meydan/AVM/bina üstü harfleri, dükkan/kafe logolarını, otobüs/plaka yazılarını eksiksiz `detectedTexts` içine yaz. Hiç yazı yoksa `detectedTexts` dizisini boş bırak (`[]`), asla yazı uydurma.',
-      '\nADIM 3 — KESİN KOORDİNAT VE DÜRÜSTLÜK:',
-      '- Yalnızca gerçekten eşleştirdiğin somut bir yer/bina/meydan varsa `searchQueries` dizisine yerel resmi adını ekle (genel "park", "meydan", "street", "cafe" gibi tekil belirsiz kelimeler EKLEME).',
-      '- Eğer tekil/kesin bir yapı görünüyorsa `latitude`/`longitude` koordinatını o noktanın gerçek koordinatına yakın ver ve `radiusMeters` değerini gerçekçi tut.',
-      '- Eğer ön planda kişi olsa bile arka plandaki bina/kıyı/manzaradan yer bulunabiliyorsa mutlaka değerlendir. Gerçekten ayırt edici hiçbir ipucu yoksa uydurma adres verme, `confidence: "low"` ve geniş `radiusMeters` kullan.',
+        ? `\n${hintLines.join('\n')}\nİstifadəçinin verdiyi ölkə/şəhər ipucunu nəzərə al; amma vizual dəlillər açıq şəkildə başqa yeri göstərirsə, dürüstcə bildir.`
+        : '\nİstifadəçi ölkə/şəhər qeyd etməyib; bütün vizual dəlilləri sıfırdan təhlil et.',
+      '\nADDIM 1 — EŞSİZ DETALLARIN ARAŞDIRILMASI (YAZI OLMASA BELƏ):',
+      '- Ən vacib sual: Bu yerdə NƏ EŞSİZ, TƏKRARLANMAZDIR? Eyni şəhərdə oxşar tikililərlə (eyni vaxtda tikilmiş qüllələr, eyni üslublu binalar) səhv salma. Dəqiq fərqləndirici detalları tap və onları `clues` içinə yaz.',
+      '- Yüksək binalar və qüllələr üçün: qüllə sayı, hər qüllənin forması (alov, əyri, bükülmüş, piramida, silindr), fasad naxışı və örtüyü (şüşə, mərmər, ağ daş, alüminium panellər), tac/teppə hissəsi, dam örtüyü, künc bucaqları, tikmə materialı, tikilmə dövrünün üslubu.',
+      '- Bina cəbhəsi: pəncərə ritmi və ölçüsü, eyvanlar, məhəccərlər, tağlar, sütunlar, kərpic/daş/panel işləməsi.',
+      '- Uzaq fon silueti: dəniz/göl/dağ, qarşı sahil, körpü, nəhəng bayraq dirəyi, qüllə, dönər çarx, məscid minarəsi, abidə, tanınan yüksəklik siluetləri (məs. Flame Towers, Crystal Hall, Qız Qalası, Galata, Xəzər sahilləri və s.).',
+      '- Küçə və zəmin: səki daşları, bordür, skamya, işıq dirəyi, maneə, yol nişanları, asfalt xətləri, avtomobillərin marka/model/plaka formatı.',
+      '- Ərazinin bitki örtüyü, fəsili, günəş/kölgə istiqaməti, dəniz/göy rəngi.',
+      '\nADDIM 2 — FONDAN YAZILARI OXU (VARSA):',
+      '- Ön plandan ən uzaq fona kimi bütün lövhələri, meydan/ticarət mərkəzi/bina üstü hərfləri, mağaza/kafe loqosunu, avtobus/nömrə nişanlarını tam `detectedTexts` siyahısına yaz. Mətn yoxdursa `detectedTexts` boş burax (`[]`), əsla yazı uydurma.',
+      '\nADDIM 3 — XƏRİTƏ ÜÇÜN DƏQİQ SORĞULAR:',
+      '- `searchQueries` siyahısına tapdığın binanın/meydanın YERLİ RƏSMİ ADINI və İNGİLİSCƏ adını yaz (OpenStreetMap/Photon/Nominatim-də tapılacaq formada). Eyni şəhərdə oxşar adlı başqa yer varsa, onları qarışdırma — dəqiq adı yaz.',
+      '- Yalnız əmin olduğun eşsiz bir yer varsa `confidence: "high"` qoy. Bir neçə oxşar yer mümkünsə, `confidence: "medium"` seçib `alternatives` siyahısına 3–4 oxşar yeri ayrı-ayrı qeyd et (hər biri üçün qısa ad, şəhər, ölkə, koordinat, səbəb).',
+      '- Heç bir fərqləndirici dəlil yoxdursa uydurma ünvan vermə, `confidence: "low"` qoy və geniş radius istifadə et.',
+      '- SÜRƏT: qısa və dəqiq yaz, uzun izah etmə.',
     ].join('\n');
 
     const systemInstruction =
-      'Sen dünya çapında mimari, coğrafya ve görsel konum (GeoGuessr / OSINT) uzmanısın. Her zaman Türkçe yanıt ver. Fotoğrafta yazı olmasa bile binaları, ufuk çizgisini, sokak lambalarını, kaldırımları, kıyıları ve simge yapıları didik didik incele. Asla ilgisiz bir meydan veya rastgele semt uydurma; emin olmadığın noktada açık ve dürüst ol.';
+      'Sən dünya səviyyəli memarlıq, coğrafiya və görüntü əsaslı yer tapma (GeoGuessr / OSINT) mütəxəssisisən. Həmişə Azərbaycan dilində cavab ver. Şəkildəki hər detalı — binaların eşsiz memarlığı, siluet, material, yazılar, işıq dirəkləri, səkilər və üfüq xəttini — diqqətlə araşdır. Eyni şəhərdəki oxşar tikililərlə qarışdırma; yalnız həqiqətən uyğun gələn yeri adlandır. Əmin olmadıqda dürüst ol və alternativləri göstər.';
 
     let interaction;
     let lastError: unknown;
@@ -558,7 +634,7 @@ app.post('/api/locate', async (req, res) => {
             },
           ],
           generation_config: {
-            thinking_level: 'medium',
+            thinking_level: 'low',
           },
           response_format: {
             type: 'text',
@@ -585,7 +661,7 @@ app.post('/api/locate', async (req, res) => {
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
       res.status(502).json({
-        error: 'Görsel analiz tamamlandı ancak yapılandırılmış konum yanıtı üretilemedi.',
+        error: 'Vizual analiz bitdi, amma strukturlaşdırılmış yer cavabı yaradılmadı.',
       });
       return;
     }
@@ -595,7 +671,7 @@ app.post('/api/locate', async (req, res) => {
       parsed = JSON.parse(rawText) as Record<string, unknown>;
     } catch {
       res.status(502).json({
-        error: 'Konum analizi yanıtı çözümlenemedi. Lütfen tekrar deneyin.',
+        error: 'Yer analizi cavabı oxunmadı. Yenidən cəhd edin.',
       });
       return;
     }
@@ -666,9 +742,20 @@ app.post('/api/locate', async (req, res) => {
     }
 
     const referencePhrases = [landmark, ...aiSearchQueries, ...aiDetectedTexts].filter(Boolean);
+    const around =
+      isValidLatLon(parsed.latitude, parsed.longitude) &&
+      !(parsed.latitude === 0 && parsed.longitude === 0)
+        ? { lat: Number(parsed.latitude), lon: Number(parsed.longitude) }
+        : undefined;
     const verifiedPlaces =
       expandedQueries.length > 0
-        ? await resolveVerifiedPlaces(expandedQueries, targetCity, targetCountry, referencePhrases)
+        ? await resolveVerifiedPlaces(
+            expandedQueries,
+            targetCity,
+            targetCountry,
+            referencePhrases,
+            around,
+          )
         : [];
 
     // Keep ONLY verified places whose distinctive name genuinely matches the landmark/sign
@@ -698,10 +785,10 @@ app.post('/api/locate', async (req, res) => {
     let finalLabel =
       cleanText(parsed.confidenceLabel, 60) ||
       (confidence === 'high'
-        ? 'Yüksek eşleşme'
+        ? 'Dəqiq uyğunluq'
         : confidence === 'medium'
-          ? 'Orta güven tahmini'
-          : 'Geniş bölge tahmini');
+          ? 'Orta ehtimal'
+          : 'Geniş ərazi təxmini');
 
     // Only snap AI coordinate to OSM/Photon when there is a STRONG distinctive name match AND close distance
     if (strongVerifiedPlaces.length > 0) {
@@ -714,7 +801,7 @@ app.post('/api/locate', async (req, res) => {
         finalCity = finalCity || topHit.city;
         finalCountry = finalCountry || topHit.country;
         confidence = 'medium';
-        finalLabel = 'Harita kaydıyla eşleşti';
+        finalLabel = 'Xəritə qeydi ilə uyğunlaşdı';
       } else if (
         finalLon !== null &&
         distanceMeters(finalLat, finalLon, topHit.latitude, topHit.longitude) < 8000
@@ -727,7 +814,7 @@ app.post('/api/locate', async (req, res) => {
         finalCountry = finalCountry || topHit.country;
         if (confidence === 'medium') {
           confidence = 'high';
-          finalLabel = 'Haritada doğrulandı';
+          finalLabel = 'Xəritədə təsdiqləndi';
         }
       }
     }
@@ -753,7 +840,7 @@ app.post('/api/locate', async (req, res) => {
               typeof item === 'object' && item !== null && isValidLatLon(item.latitude, item.longitude),
           )
           .map((item) => ({
-            label: cleanText(item.label, 100) || 'Alternatif konum',
+            label: cleanText(item.label, 100) || 'Alternativ yer',
             city: cleanText(item.city, 80),
             country: cleanText(item.country, 80),
             latitude: Number(item.latitude),
@@ -775,7 +862,7 @@ app.post('/api/locate', async (req, res) => {
       longitude: number;
       radiusMeters: number;
       reason: string;
-      source: 'ai' | 'photon' | 'nominatim';
+      source: 'ai' | 'photon' | 'nominatim' | 'overpass';
     }> = [...aiAlternatives];
     for (const hit of strongVerifiedPlaces) {
       if (finalLat !== null && finalLon !== null) {
@@ -792,10 +879,42 @@ app.post('/api/locate', async (req, res) => {
           latitude: hit.latitude,
           longitude: hit.longitude,
           radiusMeters: hit.radiusMeters,
-          reason: `Harita kaydıyla "${hit.name}" olarak eşleşti.`,
+          reason: `Xəritə qeydi ilə "${hit.name}" kimi uyğunlaşdı.`,
           source: hit.source,
         });
       }
+    }
+
+    const candidateEntries: Array<{
+      label: string;
+      city: string;
+      country: string;
+      latitude: number;
+      longitude: number;
+      radiusMeters: number;
+      reason: string;
+      source: 'ai' | 'photon' | 'nominatim' | 'overpass';
+    }> = [];
+
+    if (finalLat !== null && finalLon !== null) {
+      candidateEntries.push({
+        label: finalLandmark || district || finalCity || finalCountry || 'Naməlum yer',
+        city: finalCity,
+        country: finalCountry,
+        latitude: finalLat,
+        longitude: finalLon,
+        radiusMeters: finalRadius,
+        reason: finalLabel,
+        source: 'ai',
+      });
+    }
+
+    for (const alt of mergedAlternatives) {
+      if (candidateEntries.length >= 4) break;
+      const alreadyHas = candidateEntries.some(
+        (c) => distanceMeters(c.latitude, c.longitude, alt.latitude, alt.longitude) < 120,
+      );
+      if (!alreadyHas) candidateEntries.push({ ...alt });
     }
 
     res.json({
@@ -812,6 +931,7 @@ app.post('/api/locate', async (req, res) => {
       summary: cleanText(parsed.summary, 650),
       clues,
       alternatives: mergedAlternatives.slice(0, 4),
+      candidates: candidateEntries,
       detectedTexts: allDetectedTexts,
       searchQueries: Array.from(new Set(expandedQueries)).slice(0, 6),
       verifiedPlaces: strongVerifiedPlaces.slice(0, 4),
@@ -825,19 +945,19 @@ app.post('/api/locate', async (req, res) => {
 
     if (status === 403 || (status === 400 && /api[_ ]?key/i.test(message))) {
       res.status(403).json({
-        error: 'API anahtarı geçersiz veya yetkisiz. Lütfen Settings > Secrets panelinden kontrol edin.',
+        error: 'API açarı yanlışdır və ya icazə yoxdur.',
       });
       return;
     }
     if (status === 429) {
       res.status(429).json({
-        error: 'İstek kotası geçici olarak doldu. Biraz bekleyip tekrar deneyin.',
+        error: 'Sorğu limiti müvəqqəti doldu. Bir az gözləyib yenidən cəhd edin.',
       });
       return;
     }
 
     res.status(500).json({
-      error: 'Görsel konum analizi sırasında bir hata oluştu. Lütfen tekrar deneyin.',
+      error: 'Vizual yer analizi zamanı xəta baş verdi. Yenidən cəhd edin.',
     });
   }
 });
@@ -847,7 +967,7 @@ app.get('/api/reverse-geocode', async (req, res) => {
   const lon = Number(req.query.lon);
 
   if (!isValidLatLon(lat, lon)) {
-    res.status(400).json({ error: 'Geçersiz enlem veya boylam değeri.' });
+    res.status(400).json({ error: 'Enlik və ya uzunluq dəyəri yanlışdır.' });
     return;
   }
 
@@ -861,7 +981,7 @@ app.get('/api/reverse-geocode', async (req, res) => {
     url.searchParams.set('lon', String(lon));
     url.searchParams.set('zoom', '18');
     url.searchParams.set('addressdetails', '1');
-    url.searchParams.set('accept-language', 'tr');
+    url.searchParams.set('accept-language', 'az');
 
     const response = await fetch(url.toString(), {
       signal: controller.signal,
@@ -872,7 +992,7 @@ app.get('/api/reverse-geocode', async (req, res) => {
     });
 
     if (!response.ok) {
-      res.status(502).json({ error: 'Adres sorgusu yanıt vermedi.' });
+      res.status(502).json({ error: 'Ünvan sorğusu cavab vermədi.' });
       return;
     }
 
@@ -893,7 +1013,7 @@ app.get('/api/reverse-geocode', async (req, res) => {
       postcode: cleanText(addr.postcode, 30) || null,
     });
   } catch {
-    res.status(502).json({ error: 'Adres bilgisi alınamadı.' });
+    res.status(502).json({ error: 'Ünvan məlumatı alınmadı.' });
   } finally {
     clearTimeout(timeout);
   }

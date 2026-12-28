@@ -161,6 +161,22 @@ export interface AnalysisRecord {
   verifiedPlaces: PlaceCandidate[];
 }
 
+export interface AiDetectionResult {
+  /** Final AI probability in percent (1..99), or null when no model could run. */
+  aiPercent: number | null;
+  verdict: 'ai' | 'unsure' | 'real';
+  verdictLabel: string;
+  pixelPercent: number | null;
+  tamarilloPercent: number | null;
+  pePercent: number | null;
+  metadataFlags: string[];
+  filenameHint: string | null;
+  cameraEvidence: string | null;
+  stripped: boolean;
+  note: string;
+  modelWarning: string | null;
+}
+
 export interface MapTarget {
   label: string;
   subtitle?: string;

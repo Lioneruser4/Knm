@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
 import { Upload, X, AlertCircle, MapPin, RotateCcw, ImagePlus, Search } from 'lucide-react';
 import type {
+  AiDetectionResult,
   ExifMetadata,
   MapTarget,
   PixelScanReport,
@@ -35,6 +36,7 @@ import {
 import type { DetectedPlate, PlaceHint } from './utils/ocr';
 import { analyzePixels } from './utils/pixelScan';
 import { runGeoClip } from './utils/geoclip';
+import { runAiCheck } from './utils/aiDetect';
 import type { GeoClipResult } from './utils/geoclip';
 import { searchNearbyPhotos } from './utils/nearby';
 import { LocationMap } from './components/LocationMap';
@@ -66,6 +68,7 @@ const SCAN_STEPS = [
   'Məşhur yerlər və açıq xəritə uyğunlaşdırılır…',
   'İkinci keçid: daha dərin axtarış…',
   'GeoCLIP AI: dünya koordinatları ilə müqayisə…',
+  'AI yoxlaması: şəkil AI ilə yaradılıb, yoxsa real foto…',
 ];
 
 function isValidCoord(lat: number, lon: number): boolean {
@@ -635,6 +638,10 @@ export default function App() {
   const [deviceWatermark, setDeviceWatermark] = useState<string | null>(null);
   const [nearbyPhotos, setNearbyPhotos] = useState<NearbyPhoto[]>([]);
   const [nearbyState, setNearbyState] = useState<'idle' | 'loading' | 'done' | 'empty'>('idle');
+  const [aiReport, setAiReport] = useState<AiDetectionResult | null>(null);
+  const [aiChecking, setAiChecking] = useState(false);
+  const [aiProgress, setAiProgress] = useState('');
+  const aiRunId = useRef(0);
 
   useEffect(() => {
     if (!isBusy) {
@@ -722,6 +729,30 @@ export default function App() {
       return data as VisualAnalysisResult;
     } catch {
       return null;
+    }
+  };
+
+  const runAiCheckForFile = async (file: File) => {
+    const runId = ++aiRunId.current;
+    setAiReport(null);
+    setAiChecking(true);
+    setAiProgress('AI yoxlaması: faylın izləri oxunur…');
+    try {
+      const exif = await extractExifMetadata(file).catch(() => null);
+      const report = await runAiCheck(file, {
+        exif,
+        onProgress: (label) => {
+          if (aiRunId.current === runId) setAiProgress(label);
+        },
+      });
+      if (aiRunId.current === runId) setAiReport(report);
+    } catch {
+      if (aiRunId.current === runId) setAiReport(null);
+    } finally {
+      if (aiRunId.current === runId) {
+        setAiChecking(false);
+        setAiProgress('');
+      }
     }
   };
 
@@ -933,6 +964,7 @@ export default function App() {
     }
     setPreviewUrl(URL.createObjectURL(file));
     setLastFile(file);
+    void runAiCheckForFile(file);
     void runAnalysis(file, { country: manualCountry, city: manualCity });
   };
 
@@ -973,12 +1005,40 @@ export default function App() {
     setProgressNote('');
     setPlates([]);
     setDeviceWatermark(null);
+    aiRunId.current += 1;
+    setAiReport(null);
+    setAiChecking(false);
+    setAiProgress('');
   };
 
   const openPicker = () => fileInputRef.current?.click();
 
   const isSure = Boolean(outcome && outcome.confidence === 'high');
   const showCandidateList = Boolean(outcome && !isSure && outcome.candidates.length > 1);
+
+  const aiTone = aiReport
+    ? aiReport.verdict === 'ai'
+      ? {
+          box: 'bg-rose-50 border-rose-200 text-rose-700',
+          bar: 'bg-rose-500',
+          chip: 'bg-rose-50 text-rose-700 border-rose-200',
+        }
+      : aiReport.verdict === 'real'
+        ? {
+            box: 'bg-emerald-50 border-emerald-200 text-emerald-700',
+            bar: 'bg-emerald-500',
+            chip: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+          }
+        : {
+            box: 'bg-amber-50 border-amber-200 text-amber-700',
+            bar: 'bg-amber-500',
+            chip: 'bg-amber-50 text-amber-700 border-amber-200',
+          }
+    : {
+        box: 'bg-slate-50 border-slate-200 text-slate-600',
+        bar: 'bg-slate-400',
+        chip: 'bg-slate-100 text-slate-600 border-slate-200',
+      };
 
   const exifRows: Array<{ label: string; value: string }> = [];
   if (exifInfo) {
@@ -1076,6 +1136,7 @@ export default function App() {
               </h1>
               <p className="text-sm sm:text-base text-slate-600 max-w-md mx-auto">
                 Şəkil seçin və ya buraya atın. Bina, siluet və yazıları araşdırıb dəqiq yeri xəritədə göstərəcəyik.
+                Həm də şəklin AI ilə yaradılıb-yaradılmadığını faizlə yoxlayacağıq.
               </p>
             </div>
 
@@ -1096,8 +1157,8 @@ export default function App() {
               <span className="text-sm text-slate-500 mt-1.5">JPEG, PNG, WebP, GIF və ya HEIC</span>
             </button>
             <p className="text-xs text-slate-400 text-center mt-4 max-w-md mx-auto">
-              Yazı və nişanlarla yer dəqiq tapılmasa, GeoCLIP açıq AI modeli şəkli yoxlayır. İlk dəfə
-              təxminən 250 MB model yüklənir; sonra brauzerdə saxlanılır.
+              AI yoxlaması üçün ilk dəfə təxminən 36 MB, yer tapmaq üçün GeoCLIP modeli üçün təxminən
+              250 MB yüklənir; sonra brauzerdə saxlanılır. Hamısı brauzerdə işləyir, API açarı lazım deyil.
             </p>
           </section>
         ) : (
@@ -1261,6 +1322,105 @@ export default function App() {
                 </div>
               </div>
             </section>
+
+            {/* AI photo check: works even when EXIF is stripped or the image was re-downloaded */}
+            {previewUrl && (aiChecking || aiReport) && (
+              <section
+                className="rounded-3xl bg-white border border-slate-200 shadow-xl shadow-slate-900/5 p-5 sm:p-6"
+                aria-label="AI yoxlaması"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-start gap-4">
+                  <div
+                    className={`shrink-0 w-28 h-28 rounded-2xl border flex flex-col items-center justify-center text-center ${aiTone.box}`}
+                  >
+                    {aiReport ? (
+                      <>
+                        <span className="text-3xl font-extrabold leading-none tabular-nums">
+                          {aiReport.aiPercent === null ? '—' : `%${aiReport.aiPercent}`}
+                        </span>
+                        <span className="mt-1 text-[10px] font-semibold uppercase tracking-wider">
+                          AI ehtimalı
+                        </span>
+                      </>
+                    ) : (
+                      <span
+                        className="w-9 h-9 rounded-full border-2 border-slate-300 border-t-slate-700 animate-spin"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </div>
+                  <div className="flex-1 min-w-0 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-bold text-slate-900">AI yoxlaması</h2>
+                      {aiReport && (
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 text-[11px] font-semibold rounded-full border ${aiTone.chip}`}
+                        >
+                          {aiReport.verdictLabel}
+                        </span>
+                      )}
+                    </div>
+                    {aiChecking && !aiReport ? (
+                      <p className="text-sm text-slate-600">
+                        {aiProgress || 'AI modelləri şəkli yoxlayır…'}
+                      </p>
+                    ) : aiReport ? (
+                      <>
+                        {aiReport.aiPercent !== null && (
+                          <div className="h-2 w-full max-w-md rounded-full bg-slate-100 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${aiTone.bar}`}
+                              style={{ width: `${aiReport.aiPercent}%` }}
+                            />
+                          </div>
+                        )}
+                        <div className="flex flex-wrap gap-1.5 text-[11px]">
+                          {aiReport.tamarilloPercent !== null && (
+                            <span className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-600">
+                              Model 1 (Tamarillo): %{aiReport.tamarilloPercent} AI
+                            </span>
+                          )}
+                          {aiReport.pePercent !== null && (
+                            <span className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-600">
+                              Model 2 (Perception Encoder): %{aiReport.pePercent} AI
+                            </span>
+                          )}
+                          {aiReport.metadataFlags.map((flag) => (
+                            <span
+                              key={flag}
+                              className="px-2 py-1 rounded-lg bg-rose-50 border border-rose-200 text-rose-700"
+                            >
+                              Metaməlumat: {flag}
+                            </span>
+                          ))}
+                          {aiReport.filenameHint && (
+                            <span className="px-2 py-1 rounded-lg bg-rose-50 border border-rose-200 text-rose-700">
+                              Fayl adı: {aiReport.filenameHint}
+                            </span>
+                          )}
+                          {aiReport.cameraEvidence && (
+                            <span className="px-2 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700">
+                              Kamera izi: {aiReport.cameraEvidence}
+                            </span>
+                          )}
+                          {aiReport.stripped && (
+                            <span className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-500">
+                              EXIF silinib
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 leading-relaxed">{aiReport.note}</p>
+                        {aiReport.modelWarning && (
+                          <p className="text-xs text-amber-600 leading-relaxed">
+                            {aiReport.modelWarning}
+                          </p>
+                        )}
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+              </section>
+            )}
 
             {/* Active candidate details + confidence */}
             {!isBusy && outcome && activeCandidate && (

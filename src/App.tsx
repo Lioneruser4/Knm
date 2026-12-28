@@ -34,6 +34,8 @@ import {
 } from './utils/ocr';
 import type { DetectedPlate, PlaceHint } from './utils/ocr';
 import { analyzePixels } from './utils/pixelScan';
+import { runGeoClip } from './utils/geoclip';
+import type { GeoClipResult } from './utils/geoclip';
 import { searchNearbyPhotos } from './utils/nearby';
 import { LocationMap } from './components/LocationMap';
 
@@ -63,6 +65,7 @@ const SCAN_STEPS = [
   'Yazılar oxunur və yarımçıq hərflər tamamlanır…',
   'Məşhur yerlər və açıq xəritə uyğunlaşdırılır…',
   'İkinci keçid: daha dərin axtarış…',
+  'GeoCLIP AI: dünya koordinatları ilə müqayisə…',
 ];
 
 function isValidCoord(lat: number, lon: number): boolean {
@@ -82,15 +85,36 @@ function distanceMeters(lat1: number, lon1: number, lat2: number, lon2: number):
 
 function parseReverseAddress(data: {
   display_name?: string;
+  displayName?: string;
+  road?: string | null;
+  neighbourhood?: string | null;
+  suburb?: string | null;
+  city?: string | null;
+  state?: string | null;
+  country?: string | null;
+  postcode?: string | null;
   address?: Record<string, string | undefined>;
 }): ReverseAddress {
+  // The local server returns an already flattened object; Nominatim returns nested `address`.
+  if (typeof data.displayName === 'string' && data.displayName) {
+    return {
+      displayName: data.displayName,
+      road: data.road ?? null,
+      neighbourhood: data.neighbourhood ?? null,
+      suburb: data.suburb ?? null,
+      city: data.city ?? null,
+      state: data.state ?? null,
+      country: data.country ?? null,
+      postcode: data.postcode ?? null,
+    };
+  }
   const addr = data.address ?? {};
   return {
     displayName: data.display_name || '',
     road: addr.road || addr.pedestrian || addr.footway || null,
     neighbourhood: addr.neighbourhood || addr.quarter || null,
     suburb: addr.suburb || addr.city_district || addr.town || null,
-    city: addr.city || addr.province || addr.municipality || addr.village || null,
+    city: addr.city || addr.town || addr.municipality || addr.village || addr.county || null,
     state: addr.state || addr.region || null,
     country: addr.country || null,
     postcode: addr.postcode || null,
@@ -253,6 +277,85 @@ function buildVisualOutcome(visual: VisualAnalysisResult): LocateOutcome {
     confidenceLabel: visual.confidenceLabel,
     summary: visual.summary || '',
     honestNote: visual.honestNote || '',
+    isExif: false,
+  };
+}
+
+async function buildGeoClipOutcome(
+  geo: GeoClipResult,
+  extras: { texts: string[]; plates: DetectedPlate[]; deviceWatermark: string | null },
+  fallbackCandidates: PlaceSuggestion[],
+): Promise<LocateOutcome> {
+  const top = geo.predictions.slice(0, 4);
+  const addresses = await Promise.all(
+    top.map((p) => fetchReverseAddress(p.latitude, p.longitude).catch(() => null)),
+  );
+
+  const candidates: PlaceSuggestion[] = [];
+  const push = (s: PlaceSuggestion) => {
+    if (candidates.length >= 4) return;
+    if (!isValidCoord(s.latitude, s.longitude)) return;
+    if (
+      candidates.some(
+        (c) => distanceMeters(c.latitude, c.longitude, s.latitude, s.longitude) < 120,
+      )
+    ) {
+      return;
+    }
+    candidates.push(s);
+  };
+
+  top.forEach((p, i) => {
+    const a = addresses[i];
+    const label =
+      a?.road || a?.neighbourhood || a?.suburb || a?.city || a?.country || 'GeoCLIP təxmini';
+    push({
+      label,
+      city: a?.city || a?.state || '',
+      country: a?.country || '',
+      latitude: p.latitude,
+      longitude: p.longitude,
+      radiusMeters: p.probability >= 0.25 ? 12000 : 30000,
+      reason: `GeoCLIP AI təxmini · %${Math.round(p.probability * 100)}`,
+      source: 'ai',
+    });
+  });
+  for (const c of fallbackCandidates) push(c);
+
+  const best = top[0];
+  const primary = candidates[0];
+  const confidence: 'high' | 'medium' | 'low' = best && best.probability >= 0.2 ? 'medium' : 'low';
+
+  const summaryParts: string[] = [
+    `GeoCLIP AI: ${geo.gallerySize.toLocaleString('az-AZ')} koordinatla müqayisə · ən yüksək uyğunluq %${Math.round(
+      (best?.probability ?? 0) * 100,
+    )}`,
+  ];
+  if (extras.texts.length > 0) {
+    summaryParts.push(`Oxunan yazılar: ${extras.texts.slice(0, 8).join(' · ')}`);
+  }
+  if (extras.plates.length) {
+    summaryParts.push(
+      `Nömrə nişanı: ${extras.plates
+        .map((p) => (p.country ? `${p.plate} (${p.country})` : p.plate))
+        .join(' · ')}`,
+    );
+  }
+  if (extras.deviceWatermark) {
+    summaryParts.push(`Şəkildəki cihaz izi: ${extras.deviceWatermark}`);
+  }
+
+  return {
+    title: primary?.label || 'GeoCLIP təxmini',
+    subtitle:
+      [primary?.city, primary?.country].filter(Boolean).join(', ') ||
+      (primary ? formatCoords(primary.latitude, primary.longitude) : ''),
+    candidates,
+    confidence,
+    confidenceLabel: 'GeoCLIP AI təxmini',
+    summary: summaryParts.join(' · '),
+    honestNote:
+      'GeoCLIP açıq AI modeli şəkli dünya üzrə koordinatlarla müqayisə etdi. Bu təxminidir: adətən şəhər və ya region səviyyəsində olur, dəqiq küçə olmaya bilər. Dəqiqləşdirmək üçün xəritəyə və yaxınlıqdakı şəkillərə baxın.',
     isExif: false,
   };
 }
@@ -716,7 +819,66 @@ export default function App() {
         }
       }
 
+      // 4) GeoCLIP: open AI model in the browser as a visual check when the text clues are not sure.
+      let geoClipTried = false;
+      let geoClipFailed = false;
+      const wantGeoClip = !outcome || outcome.confidence !== 'high';
+      if (wantGeoClip) {
+        geoClipTried = true;
+        setProgressNote('GeoCLIP AI modeli hazırlanır…');
+        const geo = await runGeoClip(file, { onProgress: setProgressNote }).catch(() => null);
+        const geoBest = geo?.predictions[0];
+        const geoStrong = Boolean(geoBest && geoBest.probability >= 0.25);
+        if (geo && geo.predictions.length > 0) {
+          const geoOutcome = await buildGeoClipOutcome(geo, {
+            texts,
+            plates: allPlates,
+            deviceWatermark: watermark,
+          }, []);
+          if (!outcome) {
+            outcome = geoOutcome;
+          } else if (geoStrong) {
+            // The visual model is surer than a loose text search: put it first and keep
+            // the OCR hits as extra candidates below.
+            const merged: PlaceSuggestion[] = [...geoOutcome.candidates];
+            for (const c of outcome.candidates) {
+              if (merged.length >= 4) break;
+              if (
+                merged.some(
+                  (m) => distanceMeters(m.latitude, m.longitude, c.latitude, c.longitude) < 120,
+                )
+              ) {
+                continue;
+              }
+              merged.push(c);
+            }
+            outcome = { ...geoOutcome, candidates: merged };
+          } else {
+            // Keep the text hit, add the GeoCLIP guesses as alternatives.
+            const merged: PlaceSuggestion[] = [...outcome.candidates];
+            for (const c of geoOutcome.candidates) {
+              if (merged.length >= 4) break;
+              if (
+                merged.some(
+                  (m) => distanceMeters(m.latitude, m.longitude, c.latitude, c.longitude) < 120,
+                )
+              ) {
+                continue;
+              }
+              merged.push(c);
+            }
+            outcome = { ...outcome, candidates: merged };
+          }
+        } else {
+          geoClipFailed = true;
+        }
+      }
+
       if (!outcome) {
+        const geoNote =
+          geoClipTried && geoClipFailed
+            ? ' GeoCLIP AI modeli yüklənmədi (yavaş internet və ya köhnə brauzer ola bilər).'
+            : '';
         const plateLine = allPlates.length
           ? ` Nömrə nişanı: ${allPlates
               .map((p) => (p.country ? `${p.plate} (${p.country})` : p.plate))
@@ -724,21 +886,21 @@ export default function App() {
           : '';
         if (pixelReport?.sceneType === 'cemetery') {
           setErrorText(
-            manualHint || hint
+            (manualHint || hint
               ? 'Qəbiristanlıq görünür, amma uyğun yer tapılmadı. Şəhəri dəqiq yazıb yenidən axtarın.'
-              : 'Şəkildə qəbiristanlıq görünür. Aşağıda şəhər və ölkə yazıb yenidən axtarın.',
+              : 'Şəkildə qəbiristanlıq görünür. Aşağıda şəhər və ölkə yazıb yenidən axtarın.') + geoNote,
           );
         } else if (texts.length > 0 || plateLine) {
           setErrorText(
-            `Yer tapılmadı.${texts.length ? ` Şəkildə oxunan yazılar: ${texts.slice(0, 8).join(' · ')}.` : ''}${plateLine}`,
+            `Yer tapılmadı.${texts.length ? ` Şəkildə oxunan yazılar: ${texts.slice(0, 8).join(' · ')}.` : ''}${plateLine}${geoNote}`,
           );
         } else if (pixelReport?.towerLabel) {
           setErrorText(
-            `Şəkildə ${pixelReport.towerLabel.toLowerCase()} görünür, amma ölkə bəlli deyil. Aşağıda şəhər və ölkə yazıb yenidən axtarın.`,
+            `Şəkildə ${pixelReport.towerLabel.toLowerCase()} görünür, amma ölkə bəlli deyil. Aşağıda şəhər və ölkə yazıb yenidən axtarın.${geoNote}`,
           );
         } else {
           setErrorText(
-            'Şəkildə yer tapmağa kömək edəcək yazı və ya ipucu tapılmadı. Aşağıda şəhər və ölkə yazıb yenidən axtarın.',
+            `Şəkildə yer tapmağa kömək edəcək yazı və ya ipucu tapılmadı. Aşağıda şəhər və ölkə yazıb yenidən axtarın.${geoNote}`,
           );
         }
         return;
@@ -933,6 +1095,10 @@ export default function App() {
               <span className="text-lg font-bold text-slate-900">Şəkil seçin və ya buraya atın</span>
               <span className="text-sm text-slate-500 mt-1.5">JPEG, PNG, WebP, GIF və ya HEIC</span>
             </button>
+            <p className="text-xs text-slate-400 text-center mt-4 max-w-md mx-auto">
+              Yazı və nişanlarla yer dəqiq tapılmasa, GeoCLIP açıq AI modeli şəkli yoxlayır. İlk dəfə
+              təxminən 250 MB model yüklənir; sonra brauzerdə saxlanılır.
+            </p>
           </section>
         ) : (
           <>
